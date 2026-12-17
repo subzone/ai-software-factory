@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from typing import Any
 
@@ -194,6 +195,54 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(self.a2a_calls), calls_before)
         self.assertEqual(self.posts[-1]["payload"]["root_id"], "post-1")
         self.assertIn("RESOLVED", self.posts[-1]["payload"]["message"])
+
+    def test_async_dispatch_returns_immediately_and_calls_a2a_in_background(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        done = threading.Event()
+
+        def bg_a2a(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            calls.append((url, payload))
+            if len(calls) >= 2:
+                done.set()
+            return 200, {"jsonrpc": "2.0", "id": payload["id"], "result": {"id": "t-bg"}}
+
+        async_router = BridgeRouter(
+            mattermost_client=self.router.mm,
+            thread_store=ThreadStore(":memory:"),
+            role_base_urls={"product-manager": "http://exec:8080", "cto": "http://exec:8080"},
+            default_agent_base_url="http://exec:8080",
+            callback_url="http://mattermost-bridge:8090",
+            callback_token="secret-cb",
+            a2a_caller=bg_a2a,
+            async_dispatch=True,
+        )
+        try:
+            s_cmd, r_cmd = async_router.handle(
+                "POST",
+                "/callbacks/mattermost/webhook",
+                b"token=mm-tok&command=%2Ffactory&text=product+Draft+PRD&channel_name=product-and-adr",
+            )
+            self.assertEqual(s_cmd, 200)
+            self.assertEqual(r_cmd.get("response_type"), "in_channel")
+            self.assertIn("working in background", r_cmd["text"])
+
+            s_act, r_act = async_router.handle(
+                "POST",
+                "/callbacks/mattermost/action",
+                json.dumps(
+                    {
+                        "user_name": "subzone",
+                        "context": {"task_id": "t-2", "role": "cto", "gate": "adr_approval", "decision": "approve", "token": "secret-cb"},
+                    }
+                ).encode(),
+            )
+            self.assertEqual(s_act, 200)
+            self.assertIn("Approved by @subzone", r_act["update"]["message"])
+            self.assertTrue(done.wait(timeout=2.0))
+            self.assertEqual(calls[0][1]["method"], "message/send")
+            self.assertEqual(calls[1][1]["method"], "tasks/resume")
+        finally:
+            async_router.threads.close()
 
 
 if __name__ == "__main__":

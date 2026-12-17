@@ -6,6 +6,8 @@ import hmac
 import json
 import os
 import re
+import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,12 +47,14 @@ def _urllib_a2a_call(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=300) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         return exc.code, {"error": body}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 504, {"error": str(exc)}
 
 
 def parse_human_command(text: str) -> tuple[str, str] | None:
@@ -100,6 +104,7 @@ class BridgeRouter:
         webhook_token: str = "",
         alertmanager_token: str = "",
         a2a_caller: A2ACallFn | None = None,
+        async_dispatch: bool = False,
     ) -> None:
         self.mm = mattermost_client
         self.threads = thread_store
@@ -110,6 +115,7 @@ class BridgeRouter:
         self.webhook_token = webhook_token
         self.alertmanager_token = alertmanager_token
         self._a2a_call = a2a_caller or _urllib_a2a_call
+        self.async_dispatch = async_dispatch
 
     def handle(
         self,
@@ -144,6 +150,21 @@ class BridgeRouter:
     def _agent_a2a_url(self, role: str) -> str:
         base = self.role_base_urls.get(role, self.default_agent_base_url).rstrip("/")
         return f"{base}/agents/{role}/a2a"
+
+    def _dispatch_async(self, url: str, payload: dict[str, Any]) -> None:
+        """Fire an A2A RPC call on a daemon thread so Mattermost receives an immediate HTTP 200."""
+        def _worker() -> None:
+            try:
+                status, resp = self._a2a_call(url, payload)
+                if status >= 400 or "error" in resp:
+                    print(
+                        f"Async A2A call to {url} returned status={status}: {resp}",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f"Async A2A call to {url} failed: {exc}", file=sys.stderr)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _handle_task_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         task_id = str(event.get("id") or "")
@@ -201,22 +222,24 @@ class BridgeRouter:
         if not task_id or not role:
             return HTTPStatus.BAD_REQUEST, {"error": "Missing task_id or role in action context"}
 
-        status, resp = self._a2a_call(
-            self._agent_a2a_url(role),
-            {
-                "jsonrpc": "2.0",
-                "id": f"mm-resume-{task_id}",
-                "method": "tasks/resume",
-                "params": {
-                    "id": task_id,
-                    "decision": decision,
-                    "reviewer": reviewer,
-                    "feedback": feedback,
-                },
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": f"mm-resume-{task_id}",
+            "method": "tasks/resume",
+            "params": {
+                "id": task_id,
+                "decision": decision,
+                "reviewer": reviewer,
+                "feedback": feedback,
             },
-        )
-        if status >= 400 or "error" in resp:
-            return HTTPStatus.BAD_GATEWAY, {"error": f"Agent resume failed: {resp}"}
+        }
+        target_url = self._agent_a2a_url(role)
+        if self.async_dispatch:
+            self._dispatch_async(target_url, rpc_payload)
+        else:
+            status, resp = self._a2a_call(target_url, rpc_payload)
+            if status >= 400 or "error" in resp:
+                return HTTPStatus.BAD_GATEWAY, {"error": f"Agent resume failed: {resp}"}
 
         label_map = {
             "approve": f"Approved by @{reviewer}",
@@ -262,20 +285,28 @@ class BridgeRouter:
         if context_id:
             params["contextId"] = context_id
 
-        status, resp = self._a2a_call(
-            self._agent_a2a_url(role),
-            {
-                "jsonrpc": "2.0",
-                "id": f"mm-hook-{role}",
-                "method": "message/send",
-                "params": params,
-            },
-        )
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "id": f"mm-hook-{role}",
+            "method": "message/send",
+            "params": params,
+        }
+        target_url = self._agent_a2a_url(role)
+        if self.async_dispatch:
+            self._dispatch_async(target_url, rpc_payload)
+            reply: dict[str, Any] = {
+                "text": f"Dispatched to `{role}` — working in background; updates will appear in thread."
+            }
+            if cmd_prefix:
+                reply["response_type"] = "in_channel"
+            return HTTPStatus.OK, reply
+
+        status, resp = self._a2a_call(target_url, rpc_payload)
         if status >= 400 or "error" in resp:
             return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to {role}: {resp}"}
         result = resp.get("result") or {}
         state = (result.get("status") or {}).get("state", "submitted")
-        reply: dict[str, Any] = {
+        reply = {
             "text": f"Dispatched to `{role}` (task `{result.get('id')}`, state=`{state}`)."
         }
         if cmd_prefix:
@@ -356,33 +387,42 @@ class BridgeRouter:
                 "pod": pod,
                 "summary": summary,
             }
-            code, resp = self._a2a_call(
-                self._agent_a2a_url("sre"),
-                {
-                    "jsonrpc": "2.0",
-                    "id": f"am-{fingerprint}",
-                    "method": "message/send",
-                    "params": {
-                        "contextId": context_id,
-                        "action": "triage_incident",
-                        "prompt": (
-                            f"Triage firing alert {alertname} (severity={severity}) "
-                            f"on {target}: {summary}"
-                        ),
-                        "artifacts": [alert_meta],
-                    },
+            rpc_payload = {
+                "jsonrpc": "2.0",
+                "id": f"am-{fingerprint}",
+                "method": "message/send",
+                "params": {
+                    "contextId": context_id,
+                    "action": "triage_incident",
+                    "prompt": (
+                        f"Triage firing alert {alertname} (severity={severity}) "
+                        f"on {target}: {summary}"
+                    ),
+                    "artifacts": [alert_meta],
                 },
-            )
-            if code >= 400 or "error" in resp:
-                return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to sre: {resp}"}
-            result = resp.get("result") or {}
-            dispatched.append(
-                {
-                    "context_id": context_id,
-                    "task_id": result.get("id"),
-                    "state": (result.get("status") or {}).get("state"),
-                }
-            )
+            }
+            sre_url = self._agent_a2a_url("sre")
+            if self.async_dispatch:
+                self._dispatch_async(sre_url, rpc_payload)
+                dispatched.append(
+                    {
+                        "context_id": context_id,
+                        "task_id": None,
+                        "state": "dispatched",
+                    }
+                )
+            else:
+                code, resp = self._a2a_call(sre_url, rpc_payload)
+                if code >= 400 or "error" in resp:
+                    return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to sre: {resp}"}
+                result = resp.get("result") or {}
+                dispatched.append(
+                    {
+                        "context_id": context_id,
+                        "task_id": result.get("id"),
+                        "state": (result.get("status") or {}).get("state"),
+                    }
+                )
 
         return HTTPStatus.OK, {
             "ok": True,
@@ -465,6 +505,7 @@ def main() -> None:
         callback_token=callback_token,
         webhook_token=webhook_token,
         alertmanager_token=alertmanager_token,
+        async_dispatch=True,
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
     print(f"Mattermost bridge listening on :{port}")
