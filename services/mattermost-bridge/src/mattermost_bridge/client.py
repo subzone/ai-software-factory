@@ -1,0 +1,215 @@
+"""Mattermost REST v4 client, SQLite thread store, and interactive HITL cards."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sqlite3
+import threading
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+HttpTransportFn = Callable[[str, str, dict[str, str], dict[str, Any] | None, int], tuple[int, dict[str, Any]]]
+
+
+def _urllib_http(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any] | None,
+    timeout: int,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            parsed = {"error": body}
+        return exc.code, parsed
+
+
+class ThreadStore:
+    """Persists context_id -> Mattermost root_post_id so each ticket stays in one thread."""
+
+    def __init__(self, db_path: str = ":memory:") -> None:
+        if db_path != ":memory:":
+            pathlib.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS threads (
+                context_id TEXT PRIMARY KEY,
+                channel_name TEXT NOT NULL,
+                root_post_id TEXT NOT NULL
+            )
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def get_root_post(self, context_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT root_post_id FROM threads WHERE context_id = ?",
+                (context_id,),
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def set_root_post_if_absent(self, context_id: str, channel_name: str, post_id: str) -> str:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT root_post_id FROM threads WHERE context_id = ?",
+                (context_id,),
+            ).fetchone()
+            if row:
+                return str(row[0])
+            self._conn.execute(
+                "INSERT INTO threads (context_id, channel_name, root_post_id) VALUES (?, ?, ?)",
+                (context_id, channel_name, post_id),
+            )
+            return post_id
+
+
+def build_hitl_attachments(
+    *,
+    task_id: str,
+    context_id: str,
+    role: str,
+    gate: str,
+    summary: str,
+    callback_url: str,
+    callback_token: str = "",
+) -> list[dict[str, Any]]:
+    action_url = f"{callback_url.rstrip('/')}/callbacks/mattermost/action"
+    base_ctx = {
+        "task_id": task_id,
+        "context_id": context_id,
+        "role": role,
+        "gate": gate,
+        "token": callback_token,
+    }
+    return [
+        {
+            "fallback": f"HITL gate '{gate}' requires human decision for task {task_id}",
+            "color": "#F59E0B",
+            "title": f"Human Approval Required: {gate}",
+            "text": summary,
+            "actions": [
+                {
+                    "id": "approve",
+                    "name": "Approve",
+                    "style": "good",
+                    "integration": {
+                        "url": action_url,
+                        "context": {**base_ctx, "decision": "approve"},
+                    },
+                },
+                {
+                    "id": "requestchanges",
+                    "name": "Request Changes",
+                    "style": "default",
+                    "integration": {
+                        "url": action_url,
+                        "context": {**base_ctx, "decision": "request_changes"},
+                    },
+                },
+                {
+                    "id": "reject",
+                    "name": "Reject",
+                    "style": "danger",
+                    "integration": {
+                        "url": action_url,
+                        "context": {**base_ctx, "decision": "reject"},
+                    },
+                },
+            ],
+        }
+    ]
+
+
+class MattermostClient:
+    """Posts threaded messages & HITL cards to Mattermost REST API v4."""
+
+    def __init__(
+        self,
+        base_url: str,
+        bot_token: str = "",
+        team_name: str = "ai-factory",
+        channel_ids: dict[str, str] | None = None,
+        transport: HttpTransportFn | None = None,
+        timeout: int = 10,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.bot_token = bot_token
+        self.team_name = team_name
+        self._channel_ids = dict(channel_ids or {})
+        self._transport = transport or _urllib_http
+        self._timeout = timeout
+
+    def resolve_channel_id(self, channel_name: str) -> str:
+        clean = channel_name.lstrip("#")
+        if clean in self._channel_ids:
+            return self._channel_ids[clean]
+        if not self.bot_token:
+            return clean
+        url = f"{self.base_url}/api/v4/teams/name/{self.team_name}/channels/name/{clean}"
+        status, body = self._transport(
+            "GET",
+            url,
+            {"Authorization": f"Bearer {self.bot_token}"},
+            None,
+            self._timeout,
+        )
+        if 200 <= status < 300 and body.get("id"):
+            self._channel_ids[clean] = str(body["id"])
+            return self._channel_ids[clean]
+        return clean
+
+    def post_message(
+        self,
+        *,
+        channel_name: str,
+        message: str,
+        root_id: str | None = None,
+        role_display_name: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        channel_id = self.resolve_channel_id(channel_name)
+        payload: dict[str, Any] = {
+            "channel_id": channel_id,
+            "message": message,
+        }
+        if root_id:
+            payload["root_id"] = root_id
+        props: dict[str, Any] = {}
+        if role_display_name:
+            props["override_username"] = role_display_name
+        if attachments:
+            props["attachments"] = attachments
+        if props:
+            payload["props"] = props
+
+        headers = {"Content-Type": "application/json"}
+        if self.bot_token:
+            headers["Authorization"] = f"Bearer {self.bot_token}"
+        status, body = self._transport(
+            "POST",
+            f"{self.base_url}/api/v4/posts",
+            headers,
+            payload,
+            self._timeout,
+        )
+        if status >= 400:
+            raise RuntimeError(f"Mattermost post failed ({status}): {body}")
+        return body

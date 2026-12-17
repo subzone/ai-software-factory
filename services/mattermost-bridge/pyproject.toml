@@ -1,0 +1,12 @@
+[project]
+name = "ai-factory-mattermost-bridge"
+version = "0.2.0"
+description = "Mattermost <-> A2A thread sync and interactive HITL approval bridge"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mattermost-bridge = "mattermost_bridge.app:main"

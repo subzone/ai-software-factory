@@ -1,0 +1,347 @@
+"""HTTP router and server for Mattermost <-> A2A bridge."""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from .client import MattermostClient, ThreadStore, build_hitl_attachments
+
+ROLE_ALIASES: dict[str, str] = {
+    "ceo": "ceo",
+    "cfo": "cfo",
+    "cto": "cto",
+    "product": "product-manager",
+    "product-manager": "product-manager",
+    "pm": "pm-orchestrator",
+    "pm-orchestrator": "pm-orchestrator",
+    "dev": "developer",
+    "developer": "developer",
+    "qa": "qa",
+    "sec": "security",
+    "security": "security",
+    "devops": "devops",
+    "sre": "sre",
+}
+
+A2ACallFn = Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]]]
+
+
+def _urllib_a2a_call(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, {"error": body}
+
+
+def parse_human_command(text: str) -> tuple[str, str] | None:
+    """Parse '@role <prompt>' or '/factory <role> <prompt>' into (canonical_role, prompt)."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    slash_match = re.match(r"^/factory\s+([a-zA-Z0-9_-]+)\s+(.+)$", cleaned, flags=re.DOTALL)
+    if slash_match:
+        alias, prompt = slash_match.group(1).lower(), slash_match.group(2).strip()
+        role = ROLE_ALIASES.get(alias)
+        return (role, prompt) if role else None
+    mention_match = re.match(r"^@([a-zA-Z0-9_-]+)[:,]?\s+(.+)$", cleaned, flags=re.DOTALL)
+    if mention_match:
+        alias, prompt = mention_match.group(1).lower(), mention_match.group(2).strip()
+        role = ROLE_ALIASES.get(alias)
+        return (role, prompt) if role else None
+    return None
+
+
+def parse_role_urls_env(raw: str) -> dict[str, str]:
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        return {str(k): str(v).rstrip("/") for k, v in json.loads(text).items()}
+    mapping: dict[str, str] = {}
+    for item in text.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            mapping[k.strip()] = v.strip().rstrip("/")
+    return mapping
+
+
+class BridgeRouter:
+    """Routes A2A task events to Mattermost threads and HITL callbacks back to agents."""
+
+    def __init__(
+        self,
+        *,
+        mattermost_client: MattermostClient,
+        thread_store: ThreadStore,
+        role_base_urls: dict[str, str],
+        default_agent_base_url: str,
+        callback_url: str,
+        callback_token: str = "",
+        a2a_caller: A2ACallFn | None = None,
+    ) -> None:
+        self.mm = mattermost_client
+        self.threads = thread_store
+        self.role_base_urls = {k: v.rstrip("/") for k, v in role_base_urls.items()}
+        self.default_agent_base_url = default_agent_base_url.rstrip("/")
+        self.callback_url = callback_url.rstrip("/")
+        self.callback_token = callback_token
+        self._a2a_call = a2a_caller or _urllib_a2a_call
+
+    def handle(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_path = urlparse(path).path.rstrip("/") or "/"
+        if method == "GET" and clean_path == "/healthz":
+            return HTTPStatus.OK, {"status": "ok"}
+
+        if method != "POST":
+            return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
+
+        payload = self._decode_payload(body or b"")
+        if payload is None:
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid request payload"}
+
+        if clean_path == "/events/task":
+            return self._handle_task_event(payload)
+        if clean_path == "/callbacks/mattermost/action":
+            return self._handle_action_callback(payload)
+        if clean_path == "/callbacks/mattermost/webhook":
+            return self._handle_human_webhook(payload)
+        return HTTPStatus.NOT_FOUND, {"error": "Not found"}
+
+    def _agent_a2a_url(self, role: str) -> str:
+        base = self.role_base_urls.get(role, self.default_agent_base_url).rstrip("/")
+        return f"{base}/agents/{role}/a2a"
+
+    def _handle_task_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        task_id = str(event.get("id") or "")
+        context_id = str(event.get("contextId") or task_id)
+        status_obj = event.get("status") or {}
+        state = str(status_obj.get("state") or "working")
+        status_msg = str(status_obj.get("message") or "")
+        meta = event.get("metadata") or {}
+        role = str(meta.get("role") or "pm-orchestrator")
+        display_name = str(event.get("display_name") or role)
+        hitl = meta.get("hitl") or {}
+        channel = str(event.get("channel") or hitl.get("channel") or "engineering")
+
+        root_id = self.threads.get_root_post(context_id)
+        attachments: list[dict[str, Any]] | None = None
+        if state == "input-required" and hitl.get("required"):
+            gate = str(hitl.get("gate") or "approval")
+            attachments = build_hitl_attachments(
+                task_id=task_id,
+                context_id=context_id,
+                role=role,
+                gate=gate,
+                summary=status_msg,
+                callback_url=self.callback_url,
+                callback_token=self.callback_token,
+            )
+            text = f"**[{role}]** `{state}` (task `{task_id}`)"
+        else:
+            text = f"**[{role}]** `{state}` — {status_msg} (task `{task_id}`)"
+
+        post = self.mm.post_message(
+            channel_name=channel,
+            message=text,
+            root_id=root_id,
+            role_display_name=display_name,
+            attachments=attachments,
+        )
+        post_id = str(post.get("id") or f"post-{task_id}")
+        stored_root = self.threads.set_root_post_if_absent(context_id, channel, post_id)
+        return HTTPStatus.OK, {"ok": True, "post_id": post_id, "root_id": stored_root}
+
+    def _handle_action_callback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        ctx = payload.get("context") or {}
+        token = str(ctx.get("token") or "")
+        if self.callback_token and not hmac.compare_digest(token, self.callback_token):
+            return HTTPStatus.FORBIDDEN, {"error": "Invalid callback token"}
+
+        task_id = str(ctx.get("task_id") or "")
+        role = str(ctx.get("role") or "")
+        gate = str(ctx.get("gate") or "approval")
+        decision = str(ctx.get("decision") or "approve")
+        reviewer = str(payload.get("user_name") or payload.get("user_id") or "human")
+        feedback = str(payload.get("feedback") or ctx.get("feedback") or "")
+
+        if not task_id or not role:
+            return HTTPStatus.BAD_REQUEST, {"error": "Missing task_id or role in action context"}
+
+        status, resp = self._a2a_call(
+            self._agent_a2a_url(role),
+            {
+                "jsonrpc": "2.0",
+                "id": f"mm-resume-{task_id}",
+                "method": "tasks/resume",
+                "params": {
+                    "id": task_id,
+                    "decision": decision,
+                    "reviewer": reviewer,
+                    "feedback": feedback,
+                },
+            },
+        )
+        if status >= 400 or "error" in resp:
+            return HTTPStatus.BAD_GATEWAY, {"error": f"Agent resume failed: {resp}"}
+
+        label_map = {
+            "approve": f"Approved by @{reviewer}",
+            "request_changes": f"Changes requested by @{reviewer}",
+            "reject": f"Rejected by @{reviewer}",
+        }
+        color_map = {"approve": "#10B981", "request_changes": "#3B82F6", "reject": "#EF4444"}
+        return HTTPStatus.OK, {
+            "update": {
+                "message": f"**[{role}]** Gate `{gate}` — {label_map.get(decision, decision)}",
+                "props": {
+                    "attachments": [
+                        {
+                            "color": color_map.get(decision, "#6B7280"),
+                            "title": f"Decision Recorded: {gate}",
+                            "text": f"{label_map.get(decision, decision)} (task `{task_id}`)",
+                        }
+                    ]
+                },
+            }
+        }
+
+    def _handle_human_webhook(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.callback_token:
+            incoming = str(payload.get("token") or "")
+            if not hmac.compare_digest(incoming, self.callback_token):
+                return HTTPStatus.FORBIDDEN, {"error": "Invalid webhook token"}
+
+        text = str(payload.get("text") or "")
+        parsed = parse_human_command(text)
+        if parsed is None:
+            return HTTPStatus.OK, {
+                "text": "Usage: `@<role> <instruction>` or `/factory <role> <instruction>`"
+            }
+
+        role, prompt = parsed
+        context_id = str(payload.get("root_id") or payload.get("post_id") or "")
+        action = str(payload.get("action") or "execute")
+        params: dict[str, Any] = {"action": action, "prompt": prompt}
+        if context_id:
+            params["contextId"] = context_id
+
+        status, resp = self._a2a_call(
+            self._agent_a2a_url(role),
+            {
+                "jsonrpc": "2.0",
+                "id": f"mm-hook-{role}",
+                "method": "message/send",
+                "params": params,
+            },
+        )
+        if status >= 400 or "error" in resp:
+            return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to {role}: {resp}"}
+        result = resp.get("result") or {}
+        state = (result.get("status") or {}).get("state", "submitted")
+        return HTTPStatus.OK, {
+            "text": f"Dispatched to `{role}` (task `{result.get('id')}`, state=`{state}`)."
+        }
+
+    @staticmethod
+    def _decode_payload(raw_body: bytes) -> dict[str, Any] | None:
+        if not raw_body:
+            return {}
+        text = raw_body.decode("utf-8")
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            # Mattermost slash commands & outgoing webhooks can send application/x-www-form-urlencoded
+            form = urllib.parse.parse_qs(text, keep_blank_values=True)
+            if not form:
+                return None
+            return {k: v[0] if len(v) == 1 else v for k, v in form.items()}
+
+
+def make_handler(router: BridgeRouter) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            status, payload = router.handle(method, self.path, body)
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(int(status))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    return Handler
+
+
+def main() -> None:
+    port = int(os.environ.get("PORT", "8090"))
+    mm_url = os.environ.get("MATTERMOST_URL", "http://mattermost.my-it-crew.svc.cluster.local:8065")
+    mm_token = os.environ.get("MATTERMOST_BOT_TOKEN", "")
+    team_name = os.environ.get("MATTERMOST_TEAM_NAME", "ai-factory")
+    channel_ids_raw = os.environ.get("MATTERMOST_CHANNEL_IDS", "").strip()
+    channel_ids = json.loads(channel_ids_raw) if channel_ids_raw else {}
+    db_path = os.environ.get("BRIDGE_DB_PATH", "/var/lib/ai-factory/threads.db")
+    role_urls = parse_role_urls_env(os.environ.get("A2A_PEER_URLS", ""))
+    default_agent = os.environ.get(
+        "DEFAULT_AGENT_URL", "http://ai-factory-exec-product.ai-factory.svc.cluster.local:8080"
+    )
+    callback_url = os.environ.get(
+        "BRIDGE_CALLBACK_URL", f"http://mattermost-bridge.ai-factory.svc.cluster.local:{port}"
+    )
+    callback_token = os.environ.get("MATTERMOST_CALLBACK_TOKEN", "")
+
+    router = BridgeRouter(
+        mattermost_client=MattermostClient(
+            base_url=mm_url,
+            bot_token=mm_token,
+            team_name=team_name,
+            channel_ids=channel_ids,
+        ),
+        thread_store=ThreadStore(db_path=db_path),
+        role_base_urls=role_urls,
+        default_agent_base_url=default_agent,
+        callback_url=callback_url,
+        callback_token=callback_token,
+    )
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
+    print(f"Mattermost bridge listening on :{port}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

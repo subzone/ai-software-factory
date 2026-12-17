@@ -28,7 +28,15 @@ jobs:
           python-version: "3.12"
       - name: Run bootstrap tests
         run: python3 -m unittest discover -s bootstrap/atlassian-setup/tests -p "test_*.py" -v
-      - name: Run agent-runtime tests
+      - name: Run agent-runtime tests (incl. MVP loop)
         env:
-          PYTHONPATH: services/agent-runtime/src
+          PYTHONPATH: services/agent-runtime/src:services/mattermost-bridge/src:services/mcp-sandbox/src
         run: python3 -m unittest discover -s services/agent-runtime/tests -p "test_*.py" -v
+      - name: Run mattermost-bridge tests
+        env:
+          PYTHONPATH: services/mattermost-bridge/src
+        run: python3 -m unittest discover -s services/mattermost-bridge/tests -p "test_*.py" -v
+      - name: Run mcp-sandbox tests
+        env:
+          PYTHONPATH: services/mcp-sandbox/src
+        run: python3 -m unittest discover -s services/mcp-sandbox/tests -p "test_*.py" -v

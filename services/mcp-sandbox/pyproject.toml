@@ -1,0 +1,12 @@
+[project]
+name = "ai-factory-mcp-sandbox"
+version = "0.2.0"
+description = "MCP Streamable HTTP server for ephemeral Argo Workflows and K8s Jobs in ai-factory-sandboxes"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mcp-sandbox = "mcp_sandbox.app:main"

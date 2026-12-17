@@ -1,4 +1,4 @@
-"""Lightweight zero-dependency HTTP/A2A server for Phase 1 runtime."""
+"""HTTP/A2A server for the AI Software Factory runtime."""
 
 from __future__ import annotations
 
@@ -11,8 +11,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
+from .a2a_client import A2APeerClient
+from .engine import AgentExecutor, make_http_bridge_notifier
+from .llm import LiteLLMClient
+from .mcp_client import MCPToolRouter, default_mcp_endpoints_from_env
 from .models import TaskState
 from .registry import GATED_ACTIONS, RoleRegistry
+from .store import TaskStore
 
 
 def default_roles_path() -> pathlib.Path:
@@ -28,12 +33,39 @@ def load_registry_from_env() -> RoleRegistry:
     return RoleRegistry.from_yaml(default_roles_path(), active_roles=active_roles)
 
 
+def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecutor:
+    db_path = os.environ.get("FACTORY_DB_PATH", "/tmp/ai-factory-tasks.db").strip() or ":memory:"
+    litellm_url = os.environ.get("LITELLM_BASE_URL", "http://litellm.ollama.svc.cluster.local:4000")
+    litellm_key = os.environ.get("LITELLM_API_KEY", "")
+    bridge_url = os.environ.get("MATTERMOST_BRIDGE_URL", "").strip()
+
+    store = TaskStore(db_path=db_path)
+    llm_client = LiteLLMClient(base_url=litellm_url, api_key=litellm_key)
+    mcp_router = MCPToolRouter(endpoints=default_mcp_endpoints_from_env())
+    a2a_client = A2APeerClient(default_base_url=base_url)
+    notifier = make_http_bridge_notifier(bridge_url) if bridge_url else None
+    return AgentExecutor(
+        registry=registry,
+        store=store,
+        llm_client=llm_client,
+        mcp_router=mcp_router,
+        a2a_client=a2a_client,
+        bridge_notifier=notifier,
+    )
+
+
 class FactoryRouter:
     """Pure-Python request dispatcher shared by HTTP server and offline unit tests."""
 
-    def __init__(self, registry: RoleRegistry, base_url: str) -> None:
+    def __init__(
+        self,
+        registry: RoleRegistry,
+        base_url: str,
+        executor: AgentExecutor | None = None,
+    ) -> None:
         self.registry = registry
         self.base_url = base_url.rstrip("/")
+        self.executor = executor
 
     def handle(
         self,
@@ -47,6 +79,7 @@ class FactoryRouter:
             return HTTPStatus.OK, {
                 "status": "ok",
                 "active_roles": self.registry.role_ids,
+                "live_executor": self.executor is not None,
             }
 
         if method == "GET" and clean_path == "/agents":
@@ -62,6 +95,21 @@ class FactoryRouter:
             }
 
         parts = [p for p in clean_path.split("/") if p]
+        if len(parts) == 2 and parts[0] == "tasks":
+            if method != "GET":
+                return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
+            if self.executor is None:
+                return HTTPStatus.NOT_FOUND, {"error": "Task store not enabled"}
+            record = self.executor.store.get_task(parts[1])
+            if record is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Task '{parts[1]}' not found"}
+            role_cfg = self.registry.get(record.role)
+            if role_cfg is None:
+                return HTTPStatus.NOT_FOUND, {"error": f"Role '{record.role}' not found"}
+            return HTTPStatus.OK, record.to_a2a_result(
+                role_cfg.model_tier, role_cfg.mattermost_channel
+            )
+
         if len(parts) == 4 and parts[0] == "agents" and parts[2] == ".well-known" and parts[3] == "agent-card.json":
             role_id = parts[1]
             if self.registry.get(role_id) is None:
@@ -94,6 +142,12 @@ class FactoryRouter:
         rpc_id = rpc.get("id")
         method = rpc.get("method", "message/send")
         params = rpc.get("params") or {}
+        role_cfg = self.registry.get(role_id)
+        assert role_cfg is not None
+
+        if self.executor is not None:
+            return self._handle_live_rpc(role_id, rpc_id, method, params)
+
         if method not in {"message/send", "tasks/send"}:
             return HTTPStatus.BAD_REQUEST, {
                 "jsonrpc": "2.0",
@@ -101,8 +155,6 @@ class FactoryRouter:
                 "error": {"code": -32601, "message": f"Unsupported method: {method}"},
             }
 
-        role_cfg = self.registry.get(role_id)
-        assert role_cfg is not None
         task_id = str(params.get("id") or uuid.uuid4())
         context_id = str(params.get("contextId") or uuid.uuid4())
         action = str(params.get("action") or "").strip().lower()
@@ -139,6 +191,94 @@ class FactoryRouter:
             },
         }
 
+    def _handle_live_rpc(
+        self,
+        role_id: str,
+        rpc_id: Any,
+        method: str,
+        params: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        assert self.executor is not None
+        role_cfg = self.registry.get(role_id)
+        assert role_cfg is not None
+
+        if method in {"message/send", "tasks/send"}:
+            record = self.executor.submit_task(role_id, params)
+            return HTTPStatus.OK, {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": record.to_a2a_result(role_cfg.model_tier, role_cfg.mattermost_channel),
+            }
+
+        if method == "tasks/get":
+            task_id = str(params.get("id") or "")
+            record = self.executor.store.get_task(task_id)
+            if record is None:
+                return HTTPStatus.NOT_FOUND, {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32004, "message": f"Task '{task_id}' not found"},
+                }
+            return HTTPStatus.OK, {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": record.to_a2a_result(role_cfg.model_tier, role_cfg.mattermost_channel),
+            }
+
+        if method == "tasks/cancel":
+            task_id = str(params.get("id") or "")
+            try:
+                record = self.executor.cancel_task(
+                    task_id, reason=str(params.get("reason") or "Canceled via A2A")
+                )
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32004, "message": str(exc)},
+                }
+            return HTTPStatus.OK, {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": record.to_a2a_result(role_cfg.model_tier, role_cfg.mattermost_channel),
+            }
+
+        if method == "tasks/resume":
+            task_id = str(params.get("id") or "")
+            decision = str(params.get("decision") or "")
+            reviewer = str(params.get("reviewer") or "human")
+            feedback = str(params.get("feedback") or "")
+            try:
+                record = self.executor.resume_task(
+                    task_id,
+                    decision=decision,
+                    reviewer=reviewer,
+                    feedback=feedback,
+                )
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32004, "message": str(exc)},
+                }
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }
+            return HTTPStatus.OK, {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": record.to_a2a_result(role_cfg.model_tier, role_cfg.mattermost_channel),
+            }
+
+        return HTTPStatus.BAD_REQUEST, {
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32601, "message": f"Unsupported method: {method}"},
+        }
+
 
 def make_handler(router: FactoryRouter) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
@@ -169,7 +309,8 @@ def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     base_url = os.environ.get("FACTORY_BASE_URL", f"http://127.0.0.1:{port}")
     registry = load_registry_from_env()
-    router = FactoryRouter(registry=registry, base_url=base_url)
+    executor = build_executor_from_env(registry, base_url)
+    router = FactoryRouter(registry=registry, base_url=base_url, executor=executor)
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
     print(f"AI Factory A2A runtime listening on :{port} with roles={registry.role_ids}")
     server.serve_forever()

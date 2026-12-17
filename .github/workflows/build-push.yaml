@@ -1,11 +1,11 @@
-name: Build and Push Agent Runtime
+name: Build and Push Factory Images
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
     paths:
-      - "services/agent-runtime/**"
+      - "services/**"
       - ".github/workflows/build-push.yaml"
 
 permissions:
@@ -15,6 +15,16 @@ permissions:
 jobs:
   build-push:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: agent-runtime
+            image: ghcr.io/subzone/ai-software-factory
+          - service: mattermost-bridge
+            image: ghcr.io/subzone/ai-software-factory-mattermost-bridge
+          - service: mcp-sandbox
+            image: ghcr.io/subzone/ai-software-factory-mcp-sandbox
     steps:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
@@ -29,16 +39,16 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/subzone/ai-software-factory
+          images: ${{ matrix.image }}
           tags: |
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
-            type=raw,value=0.1.0,enable={{is_default_branch}}
+            type=raw,value=0.2.0,enable={{is_default_branch}}
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: services/agent-runtime
-          file: services/agent-runtime/Dockerfile
+          context: services/${{ matrix.service }}
+          file: services/${{ matrix.service }}/Dockerfile
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

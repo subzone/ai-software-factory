@@ -1,12 +1,12 @@
 [project]
 name = "ai-factory-agent-runtime"
-version = "0.1.0"
-description = "A2A Agent Card and role runtime for the AI Software Factory"
+version = "0.2.0"
+description = "A2A Agent Card, LiteLLM execution engine, and MCP router for the AI Software Factory"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-prod = ["pyyaml>=6.0"]
+prod = ["pyyaml>=6.0", "psycopg[binary]>=3.1"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

@@ -1,0 +1,107 @@
+{{- if .Values.mattermostBridge.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mattermost-bridge
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mattermost-bridge
+    app.kubernetes.io/component: chat-bridge
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mattermost-bridge
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" . | nindent 8 }}
+        app.kubernetes.io/name: mattermost-bridge
+        app.kubernetes.io/component: chat-bridge
+    spec:
+      serviceAccountName: ai-factory-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: mattermost-bridge
+          image: "{{ .Values.mattermostBridge.image.repository }}:{{ .Values.mattermostBridge.image.tag }}"
+          imagePullPolicy: {{ .Values.mattermostBridge.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.mattermostBridge.port }}
+          env:
+            - name: PORT
+              value: {{ .Values.mattermostBridge.port | quote }}
+            - name: MATTERMOST_URL
+              value: {{ .Values.clusterEndpoints.mattermostUrl | quote }}
+            - name: MATTERMOST_TEAM_NAME
+              value: {{ .Values.mattermostBridge.teamName | quote }}
+            - name: BRIDGE_DB_PATH
+              value: /var/lib/ai-factory/threads.db
+            - name: BRIDGE_CALLBACK_URL
+              value: {{ ternary (printf "https://%s" .Values.istio.host) (printf "http://mattermost-bridge.%s.svc.cluster.local:%v" .Values.namespace .Values.mattermostBridge.port) .Values.istio.enabled | quote }}
+            - name: DEFAULT_AGENT_URL
+              value: "http://ai-factory-exec-product.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.agentRuntime.port }}"
+            - name: A2A_PEER_URLS
+              value: {{ include "ai-factory.peerUrlsJson" . | quote }}
+            - name: MATTERMOST_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: MATTERMOST_BOT_TOKEN
+                  optional: true
+            - name: MATTERMOST_CALLBACK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: MATTERMOST_CALLBACK_TOKEN
+                  optional: true
+          volumeMounts:
+            - name: bridge-data
+              mountPath: /var/lib/ai-factory
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.mattermostBridge.resources | nindent 12 }}
+      volumes:
+        - name: bridge-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mattermost-bridge
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mattermost-bridge
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mattermost-bridge
+  ports:
+    - name: http
+      port: {{ .Values.mattermostBridge.port }}
+      targetPort: http
+{{- end }}

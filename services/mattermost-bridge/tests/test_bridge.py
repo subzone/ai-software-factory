@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+import json
+import unittest
+from typing import Any
+
+from mattermost_bridge.app import BridgeRouter, parse_human_command
+from mattermost_bridge.client import MattermostClient, ThreadStore
+
+
+class BridgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.posts: list[dict[str, Any]] = []
+        self.a2a_calls: list[tuple[str, dict[str, Any]]] = []
+        self._post_seq = 0
+
+        def fake_mm_http(
+            method: str,
+            url: str,
+            headers: dict[str, str],
+            payload: dict[str, Any] | None,
+            timeout: int,
+        ) -> tuple[int, dict[str, Any]]:
+            self._post_seq += 1
+            assert payload is not None
+            self.posts.append({"url": url, "payload": payload})
+            return 201, {"id": f"post-{self._post_seq}"}
+
+        def fake_a2a(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            self.a2a_calls.append((url, payload))
+            return 200, {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"id": "task-99", "status": {"state": "completed"}},
+            }
+
+        self.router = BridgeRouter(
+            mattermost_client=MattermostClient(
+                base_url="http://mattermost:8065",
+                bot_token="bot-tok",
+                channel_ids={"product-and-adr": "ch-adr", "engineering": "ch-eng"},
+                transport=fake_mm_http,
+            ),
+            thread_store=ThreadStore(":memory:"),
+            role_base_urls={"cto": "http://exec:8080", "developer": "http://eng:8080"},
+            default_agent_base_url="http://exec:8080",
+            callback_url="http://mattermost-bridge:8090",
+            callback_token="secret-cb",
+            a2a_caller=fake_a2a,
+        )
+
+    def tearDown(self) -> None:
+        self.router.threads.close()
+
+    def test_thread_tracking_and_hitl_card_generation(self) -> None:
+        status, res1 = self.router.handle(
+            "POST",
+            "/events/task",
+            json.dumps(
+                {
+                    "id": "t1",
+                    "contextId": "ctx-100",
+                    "channel": "product-and-adr",
+                    "display_name": "CTO Agent",
+                    "status": {"state": "working", "message": "Drafting ADR"},
+                    "metadata": {"role": "cto", "hitl": {"required": False}},
+                }
+            ).encode(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res1["root_id"], "post-1")
+        self.assertNotIn("root_id", self.posts[0]["payload"])
+
+        # Second event for same contextId replies in the root thread and builds HITL buttons
+        status, res2 = self.router.handle(
+            "POST",
+            "/events/task",
+            json.dumps(
+                {
+                    "id": "t2",
+                    "contextId": "ctx-100",
+                    "channel": "product-and-adr",
+                    "display_name": "CTO Agent",
+                    "status": {"state": "input-required", "message": "Approve ADR-0002?"},
+                    "metadata": {
+                        "role": "cto",
+                        "hitl": {"required": True, "gate": "adr_approval"},
+                    },
+                }
+            ).encode(),
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(res2["root_id"], "post-1")
+        p2 = self.posts[1]["payload"]
+        self.assertEqual(p2["root_id"], "post-1")
+        attachments = p2["props"]["attachments"]
+        self.assertEqual(len(attachments[0]["actions"]), 3)
+        self.assertEqual(attachments[0]["actions"][0]["id"], "approve")
+
+    def test_action_callback_validates_token_and_updates_buttons(self) -> None:
+        bad_status, _ = self.router.handle(
+            "POST",
+            "/callbacks/mattermost/action",
+            json.dumps(
+                {
+                    "user_name": "milenko",
+                    "context": {"task_id": "t2", "role": "cto", "gate": "adr_approval", "decision": "approve", "token": "wrong"},
+                }
+            ).encode(),
+        )
+        self.assertEqual(bad_status, 403)
+
+        ok_status, resp = self.router.handle(
+            "POST",
+            "/callbacks/mattermost/action",
+            json.dumps(
+                {
+                    "user_name": "milenko",
+                    "context": {"task_id": "t2", "role": "cto", "gate": "adr_approval", "decision": "approve", "token": "secret-cb"},
+                }
+            ).encode(),
+        )
+        self.assertEqual(ok_status, 200)
+        self.assertIn("Approved by @milenko", resp["update"]["message"])
+        self.assertEqual(self.a2a_calls[0][0], "http://exec:8080/agents/cto/a2a")
+        self.assertEqual(self.a2a_calls[0][1]["method"], "tasks/resume")
+
+    def test_human_webhook_parses_aliases_and_dispatches_a2a(self) -> None:
+        self.assertEqual(parse_human_command("@dev fix login bug"), ("developer", "fix login bug"))
+        self.assertEqual(parse_human_command("/factory pm plan sprint"), ("pm-orchestrator", "plan sprint"))
+        self.assertIsNone(parse_human_command("plain chat message"))
+
+        status, resp = self.router.handle(
+            "POST",
+            "/callbacks/mattermost/webhook",
+            json.dumps({"token": "secret-cb", "text": "@cto design auth", "post_id": "root-42"}).encode(),
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("Dispatched to `cto`", resp["text"])
+        self.assertEqual(self.a2a_calls[-1][1]["params"]["contextId"], "root-42")
+
+
+if __name__ == "__main__":
+    unittest.main()

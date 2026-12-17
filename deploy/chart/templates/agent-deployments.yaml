@@ -56,8 +56,16 @@ spec:
               value: {{ $root.Values.clusterEndpoints.natsUrl | quote }}
             - name: MATTERMOST_URL
               value: {{ $root.Values.clusterEndpoints.mattermostUrl | quote }}
+            - name: MATTERMOST_BRIDGE_URL
+              value: "http://mattermost-bridge.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mattermostBridge.port }}"
             - name: MCP_ATLASSIAN_URL
               value: "http://mcp-atlassian.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpAtlassian.port }}/mcp"
+            - name: MCP_SANDBOX_URL
+              value: "http://mcp-sandbox.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpSandbox.port }}/mcp"
+            - name: FACTORY_DB_PATH
+              value: /var/lib/ai-factory/tasks.db
+            - name: A2A_PEER_URLS
+              value: {{ include "ai-factory.peerUrlsJson" $root | quote }}
             - name: MCP_GITHUB_URL
               value: {{ $root.Values.clusterEndpoints.mcpGithubUrl | quote }}
             - name: MCP_KUBERNETES_URL
@@ -106,6 +114,8 @@ spec:
             - name: roles-config
               mountPath: /etc/ai-factory
               readOnly: true
+            - name: runtime-data
+              mountPath: /var/lib/ai-factory
           livenessProbe:
             httpGet:
               path: /healthz
@@ -129,6 +139,8 @@ spec:
         - name: roles-config
           configMap:
             name: ai-factory-roles
+        - name: runtime-data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
@@ -203,6 +215,8 @@ spec:
             - name: roles-config
               mountPath: /etc/ai-factory
               readOnly: true
+            - name: runtime-data
+              mountPath: /var/lib/ai-factory
           livenessProbe:
             httpGet:
               path: /healthz
@@ -222,6 +236,8 @@ spec:
         - name: roles-config
           configMap:
             name: ai-factory-roles
+        - name: runtime-data
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
