@@ -3,20 +3,20 @@ kind: Application
 metadata:
   name: ai-factory
   namespace: argocd
-  annotations:
-    argocd-image-updater.argoproj.io/image-list: runtime=ghcr.io/subzone/ai-software-factory
-    argocd-image-updater.argoproj.io/runtime.update-strategy: semver
-    argocd-image-updater.argoproj.io/write-back-method: git
   finalizers:
     - resources-finalizer.argocd.argoproj.io
 spec:
   project: argo-app-of-apps
   source:
-    repoURL: git@github.com:subzone/ai-software-factory.git
+    repoURL: https://github.com/subzone/ai-software-factory.git
     targetRevision: main
     path: deploy/chart
     helm:
       releaseName: ai-factory
+      parameters:
+        # Flip to "true" once `ai-factory-secrets` is created with Atlassian credentials
+        - name: mcpAtlassian.enabled
+          value: "false"
   destination:
     server: https://kubernetes.default.svc
     namespace: ai-factory
