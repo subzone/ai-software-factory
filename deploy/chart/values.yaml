@@ -22,9 +22,13 @@ clusterEndpoints:
   lokiUrl: http://loki-v2.loki.svc.cluster.local:3100
   argoWorkflowsUrl: http://argo-workflows-server.argo-workflows.svc.cluster.local:2746
   argocdUrl: http://argocd-server.argocd.svc.cluster.local:80
-  mcpGithubUrl: http://mcp-github.mcp-servers.svc.cluster.local:80
-  mcpKubernetesUrl: http://mcp-kubernetes.mcp-servers.svc.cluster.local:80
-  mcpFilesystemUrl: http://mcp-filesystem.mcp-servers.svc.cluster.local:80
+  mcpGithubUrl: http://mcp-github.mcp-servers.svc.cluster.local:80/mcp
+  mcpKubernetesUrl: http://mcp-kubernetes.mcp-servers.svc.cluster.local:80/mcp
+  mcpFilesystemUrl: http://mcp-filesystem.mcp-servers.svc.cluster.local:80/mcp
+
+atlassian:
+  jiraProjectKey: "KAN"
+  confluenceSpaceKey: "FACTORY"
 
 secrets:
   existingSecretName: ai-factory-secrets
@@ -54,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.2"
+    tag: "0.4.3"
     pullPolicy: IfNotPresent
   port: 8080
   resources:
@@ -101,7 +105,7 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.4.2"
+    tag: "0.4.3"
     pullPolicy: IfNotPresent
   port: 8090
   teamName: my-it-crew

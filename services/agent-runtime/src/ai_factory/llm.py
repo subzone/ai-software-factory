@@ -51,6 +51,8 @@ def _urllib_post_json(
         except json.JSONDecodeError:
             parsed = {"error": body}
         return exc.code, parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 504, {"error": str(exc)}
 
 
 class LiteLLMClient:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from .models import RoleConfig
 
 ROLE_INSTRUCTIONS: dict[str, str] = {
@@ -15,15 +17,15 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
     ),
     "cto": (
         "You are the CTO. Author concise Architecture Decision Records (ADRs) in Confluence "
-        "space FACTORY, review high-risk PRs, and pause for human approval on ADRs and merges."
+        "space {confluence_space}, review high-risk PRs, and pause for human approval on ADRs and merges."
     ),
     "product-manager": (
         "You are the Product Manager. Turn ideas into structured PRDs with clear goals, non-goals, "
-        "and testable acceptance criteria in Confluence space FACTORY before engineering starts."
+        "and testable acceptance criteria in Confluence space {confluence_space} before engineering starts."
     ),
     "pm-orchestrator": (
         "You are the PM / Delivery Orchestrator. Break approved PRDs/ADRs into Jira epics/tasks "
-        "in project FACT, enforce WIP limits, and dispatch work via delegate_a2a."
+        "in project {jira_project}, enforce WIP limits, and dispatch work via delegate_a2a."
     ),
     "developer": (
         "You are the Software Developer. Implement changes on non-main feature branches, run tests "
@@ -49,14 +51,17 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
 
 
 def build_system_prompt(role: RoleConfig) -> str:
-    base = ROLE_INSTRUCTIONS.get(role.role, f"You are {role.display_name}.")
+    jira_project = os.environ.get("JIRA_PROJECT_KEY", "KAN").strip() or "KAN"
+    confluence_space = os.environ.get("CONFLUENCE_SPACE_KEY", "FACTORY").strip() or "FACTORY"
+    base_tmpl = ROLE_INSTRUCTIONS.get(role.role, f"You are {role.display_name}.")
+    base = base_tmpl.format(jira_project=jira_project, confluence_space=confluence_space)
     peers = ", ".join(role.a2a_peers) if role.a2a_peers else "none"
     mcps = ", ".join(role.allowed_mcps) if role.allowed_mcps else "none"
     gates = ", ".join(role.hitl_gates) if role.hitl_gates else "none"
     return (
         f"{base}\n\n"
         f"Operating rules:\n"
-        f"- Jira project: FACT | Confluence space: FACTORY | Mattermost channel: #{role.mattermost_channel}\n"
+        f"- Jira project: {jira_project} | Confluence space: {confluence_space} | Mattermost channel: #{role.mattermost_channel}\n"
         f"- Allowed MCP servers: {mcps}\n"
         f"- Allowed A2A peers for delegate_a2a: {peers}\n"
         f"- Human-in-the-Loop gates requiring explicit approval: {gates}\n"
