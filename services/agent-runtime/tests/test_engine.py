@@ -10,7 +10,7 @@ from ai_factory.a2a_client import A2ADelegationError, A2APeerClient
 from ai_factory.app import FactoryRouter
 from ai_factory.engine import AgentExecutor
 from ai_factory.llm import LiteLLMClient, LLMError
-from ai_factory.mcp_client import MCPPermissionError, MCPToolRouter
+from ai_factory.mcp_client import MCPPermissionError, MCPToolRouter, StreamableHttpMCPTransport
 from ai_factory.models import TaskState
 from ai_factory.registry import RoleRegistry
 from ai_factory.store import TaskStore
@@ -232,6 +232,54 @@ class EngineUnitTests(unittest.TestCase):
         self.assertEqual(t3.state, TaskState.INPUT_REQUIRED)
         self.assertEqual(t3.hitl_gate, "strategic_pivot")
         self.assertEqual(llm_calls, 2)
+
+    def test_streamable_http_mcp_session_and_sse_handshake(self) -> None:
+        seen_calls: list[tuple[str, str | None]] = []
+
+        def fake_raw_post(
+            url: str,
+            payload: dict[str, Any],
+            headers: dict[str, str],
+            timeout: int,
+        ) -> tuple[int, dict[str, str], str]:
+            method = payload["method"]
+            seen_calls.append((method, headers.get("Mcp-Session-Id")))
+            self.assertIn("text/event-stream", headers["Accept"])
+            if method == "initialize":
+                return 200, {"mcp-session-id": "sess-xyz"}, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"init-ai-factory\",\"result\":{}}\n\n"
+            if method == "notifications/initialized":
+                return 202, {}, ""
+            if method == "tools/list":
+                self.assertEqual(headers.get("Mcp-Session-Id"), "sess-xyz")
+                return 200, {}, "event: message\ndata: " + json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"tools": [{"name": "jira_search", "description": "Search Jira"}]},
+                }) + "\n\n"
+            if method == "tools/call":
+                self.assertEqual(headers.get("Mcp-Session-Id"), "sess-xyz")
+                return 200, {}, json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"issues": ["KAN-3"]}})
+            return 404, {}, ""
+
+        router = MCPToolRouter(
+            endpoints={"atlassian": "http://mcp-atlassian:9000/mcp"},
+            transport=StreamableHttpMCPTransport(http_post=fake_raw_post),
+        )
+        cto = self.registry.get("cto")
+        assert cto is not None
+        tools, owners = router.list_tools_for_role(cto)
+        self.assertEqual([t["function"]["name"] for t in tools], ["jira_search"])
+        res = router.call_tool(cto, "jira_search", {"jql": "project = KAN"}, tool_owners=owners)
+        self.assertEqual(res["issues"], ["KAN-3"])
+        self.assertEqual(
+            seen_calls,
+            [
+                ("initialize", None),
+                ("notifications/initialized", "sess-xyz"),
+                ("tools/list", "sess-xyz"),
+                ("tools/call", "sess-xyz"),
+            ],
+        )
 
 
 if __name__ == "__main__":

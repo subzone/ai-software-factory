@@ -43,7 +43,7 @@ spec:
             - name: BRIDGE_DB_PATH
               value: /var/lib/ai-factory/threads.db
             - name: BRIDGE_CALLBACK_URL
-              value: {{ ternary (printf "https://%s" .Values.istio.host) (printf "http://mattermost-bridge.%s.svc.cluster.local:%v" .Values.namespace .Values.mattermostBridge.port) .Values.istio.enabled | quote }}
+              value: "http://mattermost-bridge.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.mattermostBridge.port }}"
             - name: DEFAULT_AGENT_URL
               value: "http://ai-factory-exec-product.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.agentRuntime.port }}"
             - name: A2A_PEER_URLS

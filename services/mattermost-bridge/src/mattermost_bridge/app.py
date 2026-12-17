@@ -97,6 +97,7 @@ class BridgeRouter:
         default_agent_base_url: str,
         callback_url: str,
         callback_token: str = "",
+        webhook_token: str = "",
         alertmanager_token: str = "",
         a2a_caller: A2ACallFn | None = None,
     ) -> None:
@@ -106,6 +107,7 @@ class BridgeRouter:
         self.default_agent_base_url = default_agent_base_url.rstrip("/")
         self.callback_url = callback_url.rstrip("/")
         self.callback_token = callback_token
+        self.webhook_token = webhook_token
         self.alertmanager_token = alertmanager_token
         self._a2a_call = a2a_caller or _urllib_a2a_call
 
@@ -238,16 +240,19 @@ class BridgeRouter:
         }
 
     def _handle_human_webhook(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if self.callback_token:
+        if self.webhook_token:
             incoming = str(payload.get("token") or "")
-            if not hmac.compare_digest(incoming, self.callback_token):
+            if not hmac.compare_digest(incoming, self.webhook_token):
                 return HTTPStatus.FORBIDDEN, {"error": "Invalid webhook token"}
 
-        text = str(payload.get("text") or "")
+        cmd_prefix = str(payload.get("command") or "").strip()
+        raw_text = str(payload.get("text") or "").strip()
+        text = f"{cmd_prefix} {raw_text}".strip() if cmd_prefix else raw_text
         parsed = parse_human_command(text)
         if parsed is None:
             return HTTPStatus.OK, {
-                "text": "Usage: `@<role> <instruction>` or `/factory <role> <instruction>`"
+                "response_type": "ephemeral",
+                "text": "Usage: `@<role> <instruction>` or `/factory <role> <instruction>`",
             }
 
         role, prompt = parsed
@@ -270,9 +275,12 @@ class BridgeRouter:
             return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to {role}: {resp}"}
         result = resp.get("result") or {}
         state = (result.get("status") or {}).get("state", "submitted")
-        return HTTPStatus.OK, {
+        reply: dict[str, Any] = {
             "text": f"Dispatched to `{role}` (task `{result.get('id')}`, state=`{state}`)."
         }
+        if cmd_prefix:
+            reply["response_type"] = "in_channel"
+        return HTTPStatus.OK, reply
 
     def _handle_alertmanager_webhook(
         self,
@@ -440,6 +448,7 @@ def main() -> None:
         "BRIDGE_CALLBACK_URL", f"http://mattermost-bridge.ai-factory.svc.cluster.local:{port}"
     )
     callback_token = os.environ.get("MATTERMOST_CALLBACK_TOKEN", "")
+    webhook_token = os.environ.get("MATTERMOST_WEBHOOK_TOKEN", "")
     alertmanager_token = os.environ.get("ALERTMANAGER_WEBHOOK_TOKEN", "")
 
     router = BridgeRouter(
@@ -454,6 +463,7 @@ def main() -> None:
         default_agent_base_url=default_agent,
         callback_url=callback_url,
         callback_token=callback_token,
+        webhook_token=webhook_token,
         alertmanager_token=alertmanager_token,
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))

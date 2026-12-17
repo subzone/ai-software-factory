@@ -54,7 +54,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.1"
+    tag: "0.4.2"
     pullPolicy: IfNotPresent
   port: 8080
   resources:
@@ -101,10 +101,10 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.4.0"
+    tag: "0.4.2"
     pullPolicy: IfNotPresent
   port: 8090
-  teamName: ai-factory
+  teamName: my-it-crew
   resources:
     requests:
       cpu: 25m

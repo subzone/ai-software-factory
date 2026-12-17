@@ -1,9 +1,10 @@
-"""Streamable HTTP MCP client router with per-role allowlists and safety blocks."""
+"""Streamable HTTP MCP client router with session support, allowlists, and safety blocks."""
 
 from __future__ import annotations
 
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -30,23 +31,117 @@ class MCPError(RuntimeError):
 
 
 MCPTransportFn = Callable[[str, dict[str, Any], int], tuple[int, dict[str, Any]]]
+RawHttpPostFn = Callable[[str, dict[str, Any], dict[str, str], int], tuple[int, dict[str, str], str]]
 
 
-def _urllib_mcp_post(url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+def parse_mcp_response_body(raw: str) -> dict[str, Any]:
+    """Parse either plain JSON or Streamable HTTP SSE (`data: {...}`) MCP payloads."""
+    stripped = raw.strip()
+    if not stripped:
+        return {}
+    if stripped.startswith("{"):
+        return json.loads(stripped)
+    last_obj: dict[str, Any] = {}
+    for line in stripped.splitlines():
+        if line.startswith("data: "):
+            data_part = line[6:].strip()
+            if data_part and data_part != "[DONE]":
+                last_obj = json.loads(data_part)
+    return last_obj
+
+
+def _default_raw_http_post(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    timeout: int,
+) -> tuple[int, dict[str, str], str]:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        method="POST",
-    )
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw else {}
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, resp_headers, resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return exc.code, {"error": {"code": exc.code, "message": body}}
+        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, resp_headers, exc.read().decode("utf-8", errors="replace")
+
+
+class StreamableHttpMCPTransport:
+    """MCP Streamable HTTP transport handling initialize, Mcp-Session-Id, and SSE."""
+
+    def __init__(self, http_post: RawHttpPostFn | None = None) -> None:
+        self._http_post = http_post or _default_raw_http_post
+        self._lock = threading.Lock()
+        self._sessions: dict[str, str] = {}
+        self._initialized: set[str] = set()
+
+    def __call__(self, url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+        self._ensure_initialized(url, timeout)
+        status, resp_headers, raw = self._post_once(url, payload, timeout)
+        if status in {400, 404} and url in self._sessions:
+            with self._lock:
+                self._sessions.pop(url, None)
+                self._initialized.discard(url)
+            self._ensure_initialized(url, timeout)
+            status, resp_headers, raw = self._post_once(url, payload, timeout)
+
+        if status >= 400:
+            parsed = parse_mcp_response_body(raw) if raw.strip().startswith(("{", "data:")) else {}
+            if "error" in parsed:
+                return status, parsed
+            return status, {"error": {"code": status, "message": raw}}
+        return status, parse_mcp_response_body(raw)
+
+    def _ensure_initialized(self, url: str, timeout: int) -> None:
+        with self._lock:
+            already = url in self._initialized
+        if already:
+            return
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": "init-ai-factory",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "ai-factory-runtime", "version": "0.4.2"},
+            },
+        }
+        status, resp_headers, _ = self._post_once(url, init_payload, timeout, use_session=False)
+        if status >= 400:
+            return
+        sid = resp_headers.get("mcp-session-id", "").strip()
+        with self._lock:
+            self._initialized.add(url)
+            if sid:
+                self._sessions[url] = sid
+        if sid:
+            self._post_once(
+                url,
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                timeout,
+                use_session=True,
+            )
+
+    def _post_once(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        timeout: int,
+        *,
+        use_session: bool = True,
+    ) -> tuple[int, dict[str, str], str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if use_session:
+            with self._lock:
+                sid = self._sessions.get(url, "")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+        return self._http_post(url, payload, headers, timeout)
 
 
 def default_mcp_endpoints_from_env() -> dict[str, str]:
@@ -73,7 +168,7 @@ class MCPToolRouter:
         timeout: int = 30,
     ) -> None:
         self.endpoints = {k: v.rstrip("/") for k, v in endpoints.items() if v}
-        self._transport = transport or _urllib_mcp_post
+        self._transport = transport or StreamableHttpMCPTransport()
         self._timeout = timeout
         self._tool_cache: dict[str, list[dict[str, Any]]] = {}
 

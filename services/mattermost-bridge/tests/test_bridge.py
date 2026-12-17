@@ -140,6 +140,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Dispatched to `cto`", resp["text"])
         self.assertEqual(self.a2a_calls[-1][1]["params"]["contextId"], "root-42")
 
+        # Form-encoded Mattermost slash command (/factory cto check KAN)
+        s_cmd, r_cmd = self.router.handle(
+            "POST",
+            "/callbacks/mattermost/webhook",
+            b"token=mm-generated-tok&command=%2Ffactory&text=cto+check+KAN&channel_name=product-and-adr",
+        )
+        self.assertEqual(s_cmd, 200)
+        self.assertEqual(r_cmd.get("response_type"), "in_channel")
+        self.assertIn("Dispatched to `cto`", r_cmd["text"])
+        self.assertEqual(self.a2a_calls[-1][1]["params"]["prompt"], "check KAN")
+
     def test_alertmanager_firing_dedup_and_resolved_in_same_thread(self) -> None:
         bad_s, _ = self.router.handle("POST", "/webhooks/alertmanager", json.dumps({"alerts": []}).encode())
         self.assertEqual(bad_s, 403)
