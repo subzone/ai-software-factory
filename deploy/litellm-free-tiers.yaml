@@ -1,0 +1,70 @@
+# Ready-to-merge LiteLLM Proxy config for free-tier multi-provider routing.
+# Merge these `model_list`, `router_settings`, and `litellm_settings` blocks into
+# the existing LiteLLM configuration running in namespace `ollama` (`litellm.ollama.svc:4000`).
+
+model_list:
+  # --- Tier: Architect (CTO, Security, CEO) ---
+  - model_name: tier-architect
+    litellm_params:
+      model: gemini/gemini-2.5-pro
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: tier-architect
+    litellm_params:
+      model: nvidia_nim/deepseek-ai/deepseek-r1
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: tier-architect
+    litellm_params:
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: tier-architect
+    litellm_params:
+      model: openrouter/deepseek/deepseek-r1:free
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  # --- Tier: Coder (Developer, DevOps) ---
+  - model_name: tier-coder
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3-coder-480b-a35b-instruct
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: tier-coder
+    litellm_params:
+      model: gemini/gemini-2.5-flash
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: tier-coder
+    litellm_params:
+      model: nvidia_nim/meta/llama-3.3-70b-instruct
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+  - model_name: tier-coder
+    litellm_params:
+      model: github/gpt-4o
+      api_key: os.environ/GITHUB_TOKEN
+
+  # --- Tier: Fast Ops (PM, Product Mgr, QA, SRE, CFO) ---
+  - model_name: tier-fast-ops
+    litellm_params:
+      model: groq/llama-3.3-70b-versatile
+      api_key: os.environ/GROQ_API_KEY
+  - model_name: tier-fast-ops
+    litellm_params:
+      model: cerebras/llama-3.3-70b
+      api_key: os.environ/CEREBRAS_API_KEY
+  - model_name: tier-fast-ops
+    litellm_params:
+      model: gemini/gemini-2.5-flash-lite
+      api_key: os.environ/GEMINI_API_KEY
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 3
+  timeout: 60
+  cooldown_time: 60
+  allowed_fails: 2
+  fallbacks:
+    - tier-architect: ["tier-coder", "tier-fast-ops"]
+    - tier-coder: ["tier-fast-ops", "tier-architect"]
+    - tier-fast-ops: ["tier-coder"]
+
+litellm_settings:
+  success_callback: ["langfuse", "prometheus"]
+  failure_callback: ["langfuse"]
+  drop_params: true

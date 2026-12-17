@@ -1,0 +1,245 @@
+{{- $root := . -}}
+{{- range $deptName, $dept := .Values.agentRuntime.departments }}
+{{- if $dept.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-factory-{{ $deptName }}
+  namespace: {{ $root.Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    {{- include "ai-factory.labels" $root | nindent 4 }}
+    app.kubernetes.io/name: ai-factory-{{ $deptName }}
+    app.kubernetes.io/component: agent-runtime
+spec:
+  replicas: {{ $dept.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-factory-{{ $deptName }}
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" $root | nindent 8 }}
+        app.kubernetes.io/name: ai-factory-{{ $deptName }}
+        app.kubernetes.io/component: agent-runtime
+    spec:
+      serviceAccountName: {{ $dept.serviceAccount }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: agent-runtime
+          image: "{{ $root.Values.agentRuntime.image.repository }}:{{ $root.Values.agentRuntime.image.tag }}"
+          imagePullPolicy: {{ $root.Values.agentRuntime.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $root.Values.agentRuntime.port }}
+          env:
+            - name: FACTORY_DEPARTMENT
+              value: {{ $deptName | quote }}
+            - name: FACTORY_ROLES
+              value: {{ join "," $dept.roles | quote }}
+            - name: FACTORY_ROLES_FILE
+              value: /etc/ai-factory/roles.yaml
+            - name: FACTORY_BASE_URL
+              value: "http://ai-factory-{{ $deptName }}.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.agentRuntime.port }}"
+            - name: PORT
+              value: {{ $root.Values.agentRuntime.port | quote }}
+            - name: LITELLM_BASE_URL
+              value: {{ $root.Values.clusterEndpoints.litellmUrl | quote }}
+            - name: LANGFUSE_HOST
+              value: {{ $root.Values.clusterEndpoints.langfuseHost | quote }}
+            - name: WEAVIATE_URL
+              value: {{ $root.Values.clusterEndpoints.weaviateUrl | quote }}
+            - name: NATS_URL
+              value: {{ $root.Values.clusterEndpoints.natsUrl | quote }}
+            - name: MATTERMOST_URL
+              value: {{ $root.Values.clusterEndpoints.mattermostUrl | quote }}
+            - name: MCP_ATLASSIAN_URL
+              value: "http://mcp-atlassian.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpAtlassian.port }}/mcp"
+            - name: MCP_GITHUB_URL
+              value: {{ $root.Values.clusterEndpoints.mcpGithubUrl | quote }}
+            - name: MCP_KUBERNETES_URL
+              value: {{ $root.Values.clusterEndpoints.mcpKubernetesUrl | quote }}
+            - name: MCP_FILESYSTEM_URL
+              value: {{ $root.Values.clusterEndpoints.mcpFilesystemUrl | quote }}
+            - name: PROMETHEUS_URL
+              value: {{ $root.Values.clusterEndpoints.prometheusUrl | quote }}
+            - name: ALERTMANAGER_URL
+              value: {{ $root.Values.clusterEndpoints.alertmanagerUrl | quote }}
+            - name: LOKI_URL
+              value: {{ $root.Values.clusterEndpoints.lokiUrl | quote }}
+            - name: ARGOCD_URL
+              value: {{ $root.Values.clusterEndpoints.argocdUrl | quote }}
+            - name: ARGO_WORKFLOWS_URL
+              value: {{ $root.Values.clusterEndpoints.argoWorkflowsUrl | quote }}
+            - name: SANDBOX_NAMESPACE
+              value: {{ $root.Values.sandboxNamespace | quote }}
+            - name: SANDBOX_TTL_SECONDS
+              value: {{ $root.Values.sandboxes.ttlSecondsAfterFinished | quote }}
+            - name: LITELLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecretName }}
+                  key: LITELLM_API_KEY
+                  optional: true
+            - name: LANGFUSE_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecretName }}
+                  key: LANGFUSE_PUBLIC_KEY
+                  optional: true
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecretName }}
+                  key: LANGFUSE_SECRET_KEY
+                  optional: true
+            - name: MATTERMOST_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $root.Values.secrets.existingSecretName }}
+                  key: MATTERMOST_BOT_TOKEN
+                  optional: true
+          volumeMounts:
+            - name: roles-config
+              mountPath: /etc/ai-factory
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $root.Values.agentRuntime.resources | nindent 12 }}
+      volumes:
+        - name: roles-config
+          configMap:
+            name: ai-factory-roles
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-factory-{{ $deptName }}
+  namespace: {{ $root.Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    {{- include "ai-factory.labels" $root | nindent 4 }}
+    app.kubernetes.io/name: ai-factory-{{ $deptName }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ai-factory-{{ $deptName }}
+  ports:
+    - name: http
+      port: {{ $root.Values.agentRuntime.port }}
+      targetPort: http
+---
+{{- end }}
+{{- end }}
+{{- range $roleName, $cfg := .Values.agentRuntime.dedicatedDeployments }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-factory-role-{{ $roleName }}
+  namespace: {{ $root.Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    {{- include "ai-factory.labels" $root | nindent 4 }}
+    app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
+    app.kubernetes.io/component: agent-runtime
+spec:
+  replicas: {{ $cfg.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" $root | nindent 8 }}
+        app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
+        app.kubernetes.io/component: agent-runtime
+    spec:
+      serviceAccountName: {{ $cfg.serviceAccount | default "ai-factory-agent" }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: agent-runtime
+          image: "{{ $root.Values.agentRuntime.image.repository }}:{{ $root.Values.agentRuntime.image.tag }}"
+          imagePullPolicy: {{ $root.Values.agentRuntime.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $root.Values.agentRuntime.port }}
+          env:
+            - name: FACTORY_DEPARTMENT
+              value: {{ $roleName | quote }}
+            - name: FACTORY_ROLES
+              value: {{ $roleName | quote }}
+            - name: FACTORY_ROLES_FILE
+              value: /etc/ai-factory/roles.yaml
+            - name: FACTORY_BASE_URL
+              value: "http://ai-factory-role-{{ $roleName }}.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.agentRuntime.port }}"
+            - name: PORT
+              value: {{ $root.Values.agentRuntime.port | quote }}
+            - name: LITELLM_BASE_URL
+              value: {{ $root.Values.clusterEndpoints.litellmUrl | quote }}
+          volumeMounts:
+            - name: roles-config
+              mountPath: /etc/ai-factory
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml $root.Values.agentRuntime.resources | nindent 12 }}
+      volumes:
+        - name: roles-config
+          configMap:
+            name: ai-factory-roles
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-factory-role-{{ $roleName }}
+  namespace: {{ $root.Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    {{- include "ai-factory.labels" $root | nindent 4 }}
+    app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
+  ports:
+    - name: http
+      port: {{ $root.Values.agentRuntime.port }}
+      targetPort: http
+---
+{{- end }}

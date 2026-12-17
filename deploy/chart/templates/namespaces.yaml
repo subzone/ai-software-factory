@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ .Values.sandboxNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    # Disable Istio sidecar injection so ephemeral Jobs/Workflows exit cleanly
+    istio-injection: disabled
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandbox-quota
+  namespace: {{ .Values.sandboxNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+spec:
+  hard:
+    limits.cpu: {{ .Values.sandboxes.resourceQuota.cpu | quote }}
+    limits.memory: {{ .Values.sandboxes.resourceQuota.memory | quote }}
+    pods: {{ .Values.sandboxes.resourceQuota.pods | quote }}

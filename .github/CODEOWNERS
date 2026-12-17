@@ -1,0 +1,6 @@
+# Require human owner review on security, RBAC, GitOps entrypoints, and CI/CD
+/deploy/chart/templates/rbac.yaml @subzone
+/deploy/chart/templates/networkpolicies.yaml @subzone
+/deploy/chart/templates/external-secret.yaml @subzone
+/deploy/argocd/ @subzone
+/.github/ @subzone

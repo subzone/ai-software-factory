@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.secret.yaml
+*sealed-secret*.local.yaml
+
+# Helm
+deploy/chart/*.tgz
+deploy/chart/charts/
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

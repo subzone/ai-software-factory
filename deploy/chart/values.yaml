@@ -1,0 +1,337 @@
+namespace: ai-factory
+sandboxNamespace: ai-factory-sandboxes
+
+istio:
+  enabled: true
+  gateway: istio-ingress/main-gateway
+  host: factory.myk8s.pp.ua
+
+storageClass: local-path
+
+clusterEndpoints:
+  litellmUrl: http://litellm.ollama.svc.cluster.local:4000
+  langfuseHost: http://langfuse.ollama.svc.cluster.local:3000
+  weaviateUrl: http://weaviate.ollama.svc.cluster.local:8080
+  mattermostUrl: http://mattermost.my-it-crew.svc.cluster.local:8065
+  mattermostPublicUrl: https://chat.myk8s.pp.ua
+  natsUrl: nats://nats.ssdlc.svc.cluster.local:4222
+  postgresHost: postgresql.ssdlc.svc.cluster.local
+  postgresPort: 5432
+  prometheusUrl: http://prometheus-server.prometheus.svc.cluster.local:80
+  alertmanagerUrl: http://prometheus-alertmanager.prometheus.svc.cluster.local:9093
+  lokiUrl: http://loki-v2.loki.svc.cluster.local:3100
+  argoWorkflowsUrl: http://argo-workflows-server.argo-workflows.svc.cluster.local:2746
+  argocdUrl: http://argocd-server.argocd.svc.cluster.local:80
+  mcpGithubUrl: http://mcp-github.mcp-servers.svc.cluster.local:80
+  mcpKubernetesUrl: http://mcp-kubernetes.mcp-servers.svc.cluster.local:80
+  mcpFilesystemUrl: http://mcp-filesystem.mcp-servers.svc.cluster.local:80
+
+secrets:
+  existingSecretName: ai-factory-secrets
+  externalSecret:
+    enabled: false
+    secretStoreRef:
+      name: cluster-secret-store
+      kind: ClusterSecretStore
+    remoteRefPrefix: ai-factory
+
+mcpAtlassian:
+  enabled: true
+  image:
+    repository: ghcr.io/sooperset/mcp-atlassian
+    tag: latest
+    pullPolicy: IfNotPresent
+  port: 9000
+  transport: streamable-http
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+
+agentRuntime:
+  image:
+    repository: ghcr.io/subzone/ai-software-factory
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  port: 8080
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  departments:
+    exec-product:
+      enabled: true
+      replicas: 1
+      serviceAccount: ai-factory-agent
+      roles:
+        - ceo
+        - cfo
+        - cto
+        - product-manager
+        - pm-orchestrator
+    engineering:
+      enabled: true
+      replicas: 1
+      serviceAccount: ai-factory-sandbox-launcher
+      roles:
+        - developer
+        - qa
+        - security
+    ops-sre:
+      enabled: true
+      replicas: 1
+      serviceAccount: ai-factory-sre
+      roles:
+        - devops
+        - sre
+  # Optional map to split individual roles out into standalone Deployments:
+  # dedicatedDeployments:
+  #   developer:
+  #     replicas: 2
+  #     serviceAccount: ai-factory-sandbox-launcher
+  dedicatedDeployments: {}
+
+mattermostBridge:
+  enabled: true
+  port: 8090
+  channels:
+    execDecisions: exec-decisions
+    productAndAdr: product-and-adr
+    engineering: engineering
+    prApprovals: pr-approvals
+    opsSre: ops-sre
+
+networkPolicies:
+  enabled: true
+
+sandboxes:
+  ttlSecondsAfterFinished: 600
+  resourceQuota:
+    cpu: "4"
+    memory: "4Gi"
+    pods: "4"
+
+roles:
+  ceo:
+    display_name: CEO Agent
+    department: exec-product
+    model_tier: tier-architect
+    mattermost_channel: exec-decisions
+    max_turns: 12
+    allowed_mcps:
+      - atlassian
+      - memory
+    hitl_gates:
+      - budget_override
+      - strategic_pivot
+    a2a_peers:
+      - cto
+      - cfo
+      - product-manager
+      - pm-orchestrator
+    skills:
+      - roadmap-prioritization
+      - scope-arbitration
+  cfo:
+    display_name: CFO / FinOps Agent
+    department: exec-product
+    model_tier: tier-fast-ops
+    mattermost_channel: exec-decisions
+    max_turns: 10
+    allowed_mcps:
+      - atlassian
+      - observability
+      - security
+    hitl_gates:
+      - budget_override
+    a2a_peers:
+      - ceo
+      - cto
+      - pm-orchestrator
+      - devops
+    skills:
+      - quota-monitoring
+      - infracost-review
+  cto:
+    display_name: CTO Agent
+    department: exec-product
+    model_tier: tier-architect
+    mattermost_channel: product-and-adr
+    max_turns: 16
+    allowed_mcps:
+      - github
+      - atlassian
+      - kubernetes
+      - memory
+    hitl_gates:
+      - adr_approval
+      - pr_merge
+    a2a_peers:
+      - ceo
+      - cfo
+      - product-manager
+      - pm-orchestrator
+      - security
+      - devops
+    skills:
+      - architecture-design
+      - adr-authoring
+      - pr-review
+  product-manager:
+    display_name: Product Manager Agent
+    department: exec-product
+    model_tier: tier-fast-ops
+    mattermost_channel: product-and-adr
+    max_turns: 14
+    allowed_mcps:
+      - atlassian
+      - memory
+    hitl_gates:
+      - prd_approval
+    a2a_peers:
+      - ceo
+      - cto
+      - pm-orchestrator
+    skills:
+      - prd-authoring
+      - acceptance-criteria
+  pm-orchestrator:
+    display_name: PM / Delivery Orchestrator Agent
+    department: exec-product
+    model_tier: tier-fast-ops
+    mattermost_channel: engineering
+    max_turns: 20
+    allowed_mcps:
+      - atlassian
+      - github
+    hitl_gates:
+      - pr_merge
+    a2a_peers:
+      - ceo
+      - cto
+      - product-manager
+      - developer
+      - qa
+      - security
+      - devops
+      - sre
+    skills:
+      - epic-breakdown
+      - a2a-task-routing
+      - wip-enforcement
+  developer:
+    display_name: Developer Agent
+    department: engineering
+    model_tier: tier-coder
+    mattermost_channel: engineering
+    max_turns: 24
+    allowed_mcps:
+      - github
+      - atlassian
+      - sandbox
+      - filesystem
+      - memory
+    hitl_gates:
+      - pr_merge
+    a2a_peers:
+      - pm-orchestrator
+      - qa
+      - security
+      - cto
+    skills:
+      - feature-implementation
+      - unit-testing
+      - pr-authoring
+  qa:
+    display_name: QA Engineer Agent
+    department: engineering
+    model_tier: tier-fast-ops
+    mattermost_channel: engineering
+    max_turns: 16
+    allowed_mcps:
+      - github
+      - atlassian
+      - sandbox
+    hitl_gates:
+      - pr_merge
+    a2a_peers:
+      - pm-orchestrator
+      - developer
+      - security
+    skills:
+      - integration-testing
+      - acceptance-verification
+  security:
+    display_name: Security Engineer Agent
+    department: engineering
+    model_tier: tier-architect
+    mattermost_channel: pr-approvals
+    max_turns: 14
+    allowed_mcps:
+      - github
+      - atlassian
+      - security
+    hitl_gates:
+      - pr_merge
+      - factory_self_update
+    a2a_peers:
+      - cto
+      - pm-orchestrator
+      - developer
+      - devops
+    skills:
+      - threat-modeling
+      - sast-sca-review
+  devops:
+    display_name: DevOps / GitOps Agent
+    department: ops-sre
+    model_tier: tier-coder
+    mattermost_channel: ops-sre
+    max_turns: 18
+    allowed_mcps:
+      - github
+      - atlassian
+      - kubernetes
+      - sandbox
+    hitl_gates:
+      - pr_merge
+      - factory_self_update
+    a2a_peers:
+      - cto
+      - cfo
+      - pm-orchestrator
+      - security
+      - sre
+    skills:
+      - gitops-authoring
+      - ci-cd-maintenance
+  sre:
+    display_name: SRE Agent
+    department: ops-sre
+    model_tier: tier-fast-ops
+    mattermost_channel: ops-sre
+    max_turns: 16
+    allowed_mcps:
+      - observability
+      - kubernetes
+      - atlassian
+      - github
+      - memory
+    hitl_gates:
+      - pr_merge
+      - factory_self_update
+    a2a_peers:
+      - devops
+      - cfo
+      - pm-orchestrator
+      - developer
+    skills:
+      - alert-triage
+      - root-cause-analysis
+      - postmortem-authoring

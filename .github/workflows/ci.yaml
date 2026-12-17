@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  helm-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+      - name: Helm lint
+        run: helm lint deploy/chart
+      - name: Helm template
+        run: helm template ai-factory deploy/chart > /tmp/rendered.yaml
+
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run bootstrap tests
+        run: python3 -m unittest discover -s bootstrap/atlassian-setup/tests -p "test_*.py" -v
+      - name: Run agent-runtime tests
+        env:
+          PYTHONPATH: services/agent-runtime/src
+        run: python3 -m unittest discover -s services/agent-runtime/tests -p "test_*.py" -v

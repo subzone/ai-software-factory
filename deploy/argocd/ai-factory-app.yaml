@@ -1,0 +1,29 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ai-factory
+  namespace: argocd
+  annotations:
+    argocd-image-updater.argoproj.io/image-list: runtime=ghcr.io/subzone/ai-software-factory
+    argocd-image-updater.argoproj.io/runtime.update-strategy: semver
+    argocd-image-updater.argoproj.io/write-back-method: git
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: argo-app-of-apps
+  source:
+    repoURL: git@github.com:subzone/ai-software-factory.git
+    targetRevision: main
+    path: deploy/chart
+    helm:
+      releaseName: ai-factory
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ai-factory
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

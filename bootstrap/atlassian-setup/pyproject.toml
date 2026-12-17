@@ -1,0 +1,12 @@
+[project]
+name = "ai-factory-atlassian-bootstrap"
+version = "0.1.0"
+description = "Idempotent Jira project and Confluence space bootstrapper for AI Software Factory"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+bootstrap-atlassian = "bootstrap_atlassian:main"
