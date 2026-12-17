@@ -48,14 +48,6 @@ spec:
               value: {{ $root.Values.agentRuntime.port | quote }}
             - name: LITELLM_BASE_URL
               value: {{ $root.Values.clusterEndpoints.litellmUrl | quote }}
-            - name: MCP_OBSERVABILITY_URL
-              value: "http://mcp-observability.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpObservability.port }}/mcp"
-            - name: MCP_SECURITY_URL
-              value: "http://mcp-security.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpSecurity.port }}/mcp"
-            - name: MCP_MEMORY_URL
-              value: "http://mcp-memory.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpMemory.port }}/mcp"
-            - name: FACTORY_MAX_CONTEXT_TASKS
-              value: {{ $root.Values.circuitBreaker.maxContextTasks | quote }}
             - name: LANGFUSE_HOST
               value: {{ $root.Values.clusterEndpoints.langfuseHost | quote }}
             - name: WEAVIATE_URL
