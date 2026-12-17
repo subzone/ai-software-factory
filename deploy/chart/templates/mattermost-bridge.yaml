@@ -60,6 +60,12 @@ spec:
                   name: {{ .Values.secrets.existingSecretName }}
                   key: MATTERMOST_CALLBACK_TOKEN
                   optional: true
+            - name: ALERTMANAGER_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: ALERTMANAGER_WEBHOOK_TOKEN
+                  optional: true
           volumeMounts:
             - name: bridge-data
               mountPath: /var/lib/ai-factory

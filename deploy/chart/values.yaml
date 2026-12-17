@@ -54,7 +54,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.2.0"
+    tag: "0.3.0"
     pullPolicy: IfNotPresent
   port: 8080
   resources:
@@ -101,7 +101,7 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.2.0"
+    tag: "0.3.0"
     pullPolicy: IfNotPresent
   port: 8090
   teamName: ai-factory
@@ -123,11 +123,26 @@ mcpSandbox:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mcp-sandbox
-    tag: "0.2.0"
+    tag: "0.3.0"
     pullPolicy: IfNotPresent
   port: 9100
   mode: argo-workflow
   defaultImage: python:3.12-slim
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+mcpObservability:
+  enabled: true
+  image:
+    repository: ghcr.io/subzone/ai-software-factory-mcp-observability
+    tag: "0.3.0"
+    pullPolicy: IfNotPresent
+  port: 9200
   resources:
     requests:
       cpu: 25m

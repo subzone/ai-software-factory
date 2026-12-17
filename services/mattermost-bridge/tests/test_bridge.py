@@ -38,14 +38,15 @@ class BridgeTests(unittest.TestCase):
             mattermost_client=MattermostClient(
                 base_url="http://mattermost:8065",
                 bot_token="bot-tok",
-                channel_ids={"product-and-adr": "ch-adr", "engineering": "ch-eng"},
+                channel_ids={"product-and-adr": "ch-adr", "engineering": "ch-eng", "ops-sre": "ch-sre"},
                 transport=fake_mm_http,
             ),
             thread_store=ThreadStore(":memory:"),
-            role_base_urls={"cto": "http://exec:8080", "developer": "http://eng:8080"},
+            role_base_urls={"cto": "http://exec:8080", "developer": "http://eng:8080", "sre": "http://ops:8080"},
             default_agent_base_url="http://exec:8080",
             callback_url="http://mattermost-bridge:8090",
             callback_token="secret-cb",
+            alertmanager_token="am-secret",
             a2a_caller=fake_a2a,
         )
 
@@ -138,6 +139,50 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Dispatched to `cto`", resp["text"])
         self.assertEqual(self.a2a_calls[-1][1]["params"]["contextId"], "root-42")
+
+    def test_alertmanager_firing_dedup_and_resolved_in_same_thread(self) -> None:
+        bad_s, _ = self.router.handle("POST", "/webhooks/alertmanager", json.dumps({"alerts": []}).encode())
+        self.assertEqual(bad_s, 403)
+
+        firing_payload = {
+            "groupKey": "gk-1",
+            "alerts": [
+                {
+                    "status": "firing",
+                    "fingerprint": "fp-crash",
+                    "labels": {
+                        "alertname": "PodCrashLooping",
+                        "severity": "critical",
+                        "namespace": "mcp-servers",
+                        "pod": "mcp-memory-xyz",
+                    },
+                    "annotations": {"summary": "mcp-memory crashlooping"},
+                }
+            ],
+        }
+        s1, r1 = self.router.handle("POST", "/webhooks/alertmanager?token=am-secret", json.dumps(firing_payload).encode())
+        self.assertEqual(s1, 200)
+        self.assertEqual(len(r1["dispatched"]), 1)
+        self.assertEqual(self.a2a_calls[-1][0], "http://ops:8080/agents/sre/a2a")
+        self.assertEqual(self.a2a_calls[-1][1]["params"]["action"], "triage_incident")
+
+        # Duplicate firing alert is deduplicated without calling sre again
+        calls_before = len(self.a2a_calls)
+        s2, r2 = self.router.handle("POST", "/webhooks/alertmanager?token=am-secret", json.dumps(firing_payload).encode())
+        self.assertEqual(s2, 200)
+        self.assertEqual(r2["deduplicated"], ["incident-fp-crash"])
+        self.assertEqual(len(self.a2a_calls), calls_before)
+
+        # Resolved alert posts into the same #ops-sre thread without calling sre
+        resolved_payload = {
+            "alerts": [{**firing_payload["alerts"][0], "status": "resolved"}],
+        }
+        s3, r3 = self.router.handle("POST", "/webhooks/alertmanager?token=am-secret", json.dumps(resolved_payload).encode())
+        self.assertEqual(s3, 200)
+        self.assertEqual(r3["resolved"], ["incident-fp-crash"])
+        self.assertEqual(len(self.a2a_calls), calls_before)
+        self.assertEqual(self.posts[-1]["payload"]["root_id"], "post-1")
+        self.assertIn("RESOLVED", self.posts[-1]["payload"]["message"])
 
 
 if __name__ == "__main__":

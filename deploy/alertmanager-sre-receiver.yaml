@@ -1,0 +1,14 @@
+# Ready-to-merge Alertmanager route & receiver snippet for the `prometheus` namespace.
+# Sends warning/critical alerts to Mattermost Bridge for SRE Agent triage & DevOps RCA.
+route:
+  routes:
+    - receiver: ai-factory-sre
+      match_re:
+        severity: warning|critical
+      continue: true
+
+receivers:
+  - name: ai-factory-sre
+    webhook_configs:
+      - url: http://mattermost-bridge.ai-factory.svc.cluster.local:8090/webhooks/alertmanager
+        send_resolved: true

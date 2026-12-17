@@ -97,6 +97,7 @@ class BridgeRouter:
         default_agent_base_url: str,
         callback_url: str,
         callback_token: str = "",
+        alertmanager_token: str = "",
         a2a_caller: A2ACallFn | None = None,
     ) -> None:
         self.mm = mattermost_client
@@ -105,6 +106,7 @@ class BridgeRouter:
         self.default_agent_base_url = default_agent_base_url.rstrip("/")
         self.callback_url = callback_url.rstrip("/")
         self.callback_token = callback_token
+        self.alertmanager_token = alertmanager_token
         self._a2a_call = a2a_caller or _urllib_a2a_call
 
     def handle(
@@ -113,7 +115,8 @@ class BridgeRouter:
         path: str,
         body: bytes | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        clean_path = urlparse(path).path.rstrip("/") or "/"
+        parsed_url = urlparse(path)
+        clean_path = parsed_url.path.rstrip("/") or "/"
         if method == "GET" and clean_path == "/healthz":
             return HTTPStatus.OK, {"status": "ok"}
 
@@ -130,6 +133,10 @@ class BridgeRouter:
             return self._handle_action_callback(payload)
         if clean_path == "/callbacks/mattermost/webhook":
             return self._handle_human_webhook(payload)
+        if clean_path == "/webhooks/alertmanager":
+            query_params = urllib.parse.parse_qs(parsed_url.query)
+            query_token = (query_params.get("token") or [""])[0]
+            return self._handle_alertmanager_webhook(payload, query_token=query_token)
         return HTTPStatus.NOT_FOUND, {"error": "Not found"}
 
     def _agent_a2a_url(self, role: str) -> str:
@@ -267,6 +274,115 @@ class BridgeRouter:
             "text": f"Dispatched to `{role}` (task `{result.get('id')}`, state=`{state}`)."
         }
 
+    def _handle_alertmanager_webhook(
+        self,
+        payload: dict[str, Any],
+        *,
+        query_token: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        if self.alertmanager_token:
+            incoming = str(query_token or payload.get("token") or "")
+            if not hmac.compare_digest(incoming, self.alertmanager_token):
+                return HTTPStatus.FORBIDDEN, {"error": "Invalid alertmanager webhook token"}
+
+        alerts = payload.get("alerts") or []
+        if not isinstance(alerts, list):
+            return HTTPStatus.BAD_REQUEST, {"error": "Invalid alerts array"}
+
+        group_key = str(payload.get("groupKey") or "default")
+        force = bool(payload.get("force", False))
+        dispatched: list[dict[str, Any]] = []
+        deduplicated: list[str] = []
+        resolved: list[str] = []
+
+        for alert in alerts:
+            if not isinstance(alert, dict):
+                continue
+            status_val = str(alert.get("status") or "firing").lower()
+            labels = alert.get("labels") or {}
+            annotations = alert.get("annotations") or {}
+            fingerprint = str(alert.get("fingerprint") or group_key)
+            context_id = f"incident-{fingerprint}"
+            alertname = str(labels.get("alertname") or "UnknownAlert")
+            severity = str(labels.get("severity") or "warning")
+            namespace = str(labels.get("namespace") or "default")
+            pod = str(labels.get("pod") or "")
+            summary = str(annotations.get("summary") or annotations.get("description") or alertname)
+
+            if status_val == "resolved":
+                root_id = self.threads.get_root_post(context_id)
+                self.threads.set_incident_active(context_id, False)
+                post = self.mm.post_message(
+                    channel_name="ops-sre",
+                    message=f"**[Alertmanager]** RESOLVED `{alertname}` in `{namespace}` — {summary}",
+                    root_id=root_id,
+                    role_display_name="Alertmanager",
+                )
+                post_id = str(post.get("id") or f"resolved-{fingerprint}")
+                self.threads.set_root_post_if_absent(context_id, "ops-sre", post_id)
+                resolved.append(context_id)
+                continue
+
+            if not force and self.threads.is_incident_active(context_id):
+                deduplicated.append(context_id)
+                continue
+
+            root_id = self.threads.get_root_post(context_id)
+            target = f"{namespace}/{pod}" if pod else namespace
+            post = self.mm.post_message(
+                channel_name="ops-sre",
+                message=f"**[Alertmanager]** FIRING `{alertname}` (`{severity}`) on `{target}` — {summary}",
+                root_id=root_id,
+                role_display_name="Alertmanager",
+            )
+            post_id = str(post.get("id") or f"alert-{fingerprint}")
+            self.threads.set_root_post_if_absent(context_id, "ops-sre", post_id)
+            self.threads.set_incident_active(context_id, True)
+
+            alert_meta = {
+                "type": "alertmanager_alert",
+                "fingerprint": fingerprint,
+                "alertname": alertname,
+                "severity": severity,
+                "namespace": namespace,
+                "pod": pod,
+                "summary": summary,
+            }
+            code, resp = self._a2a_call(
+                self._agent_a2a_url("sre"),
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"am-{fingerprint}",
+                    "method": "message/send",
+                    "params": {
+                        "contextId": context_id,
+                        "action": "triage_incident",
+                        "prompt": (
+                            f"Triage firing alert {alertname} (severity={severity}) "
+                            f"on {target}: {summary}"
+                        ),
+                        "artifacts": [alert_meta],
+                    },
+                },
+            )
+            if code >= 400 or "error" in resp:
+                return HTTPStatus.BAD_GATEWAY, {"error": f"Failed dispatching to sre: {resp}"}
+            result = resp.get("result") or {}
+            dispatched.append(
+                {
+                    "context_id": context_id,
+                    "task_id": result.get("id"),
+                    "state": (result.get("status") or {}).get("state"),
+                }
+            )
+
+        return HTTPStatus.OK, {
+            "ok": True,
+            "dispatched": dispatched,
+            "deduplicated": deduplicated,
+            "resolved": resolved,
+        }
+
     @staticmethod
     def _decode_payload(raw_body: bytes) -> dict[str, Any] | None:
         if not raw_body:
@@ -324,6 +440,7 @@ def main() -> None:
         "BRIDGE_CALLBACK_URL", f"http://mattermost-bridge.ai-factory.svc.cluster.local:{port}"
     )
     callback_token = os.environ.get("MATTERMOST_CALLBACK_TOKEN", "")
+    alertmanager_token = os.environ.get("ALERTMANAGER_WEBHOOK_TOKEN", "")
 
     router = BridgeRouter(
         mattermost_client=MattermostClient(
@@ -337,6 +454,7 @@ def main() -> None:
         default_agent_base_url=default_agent,
         callback_url=callback_url,
         callback_token=callback_token,
+        alertmanager_token=alertmanager_token,
     )
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
     print(f"Mattermost bridge listening on :{port}")

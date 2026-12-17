@@ -1,0 +1,12 @@
+[project]
+name = "ai-factory-mcp-observability"
+version = "0.3.0"
+description = "Read-only MCP Streamable HTTP server for Prometheus, Alertmanager, Loki, and ArgoCD"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mcp-observability = "mcp_observability.app:main"

@@ -25,6 +25,8 @@ jobs:
             image: ghcr.io/subzone/ai-software-factory-mattermost-bridge
           - service: mcp-sandbox
             image: ghcr.io/subzone/ai-software-factory-mcp-sandbox
+          - service: mcp-observability
+            image: ghcr.io/subzone/ai-software-factory-mcp-observability
     steps:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
@@ -43,7 +45,7 @@ jobs:
           tags: |
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
-            type=raw,value=0.2.0,enable={{is_default_branch}}
+            type=raw,value=0.3.0,enable={{is_default_branch}}
       - name: Build and push
         uses: docker/build-push-action@v6
         with:

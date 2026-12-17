@@ -52,6 +52,14 @@ class ThreadStore:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS active_incidents (
+                context_id TEXT PRIMARY KEY,
+                active INTEGER NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -79,6 +87,24 @@ class ThreadStore:
                 (context_id, channel_name, post_id),
             )
             return post_id
+
+    def is_incident_active(self, context_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active FROM active_incidents WHERE context_id = ?",
+                (context_id,),
+            ).fetchone()
+        return bool(row and row[0] == 1)
+
+    def set_incident_active(self, context_id: str, active: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO active_incidents (context_id, active) VALUES (?, ?)
+                ON CONFLICT(context_id) DO UPDATE SET active = excluded.active
+                """,
+                (context_id, 1 if active else 0),
+            )
 
 
 def build_hitl_attachments(

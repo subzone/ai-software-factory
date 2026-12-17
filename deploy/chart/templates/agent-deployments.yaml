@@ -48,6 +48,8 @@ spec:
               value: {{ $root.Values.agentRuntime.port | quote }}
             - name: LITELLM_BASE_URL
               value: {{ $root.Values.clusterEndpoints.litellmUrl | quote }}
+            - name: MCP_OBSERVABILITY_URL
+              value: "http://mcp-observability.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpObservability.port }}/mcp"
             - name: LANGFUSE_HOST
               value: {{ $root.Values.clusterEndpoints.langfuseHost | quote }}
             - name: WEAVIATE_URL
@@ -62,6 +64,8 @@ spec:
               value: "http://mcp-atlassian.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpAtlassian.port }}/mcp"
             - name: MCP_SANDBOX_URL
               value: "http://mcp-sandbox.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpSandbox.port }}/mcp"
+            - name: MCP_OBSERVABILITY_URL
+              value: "http://mcp-observability.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpObservability.port }}/mcp"
             - name: FACTORY_DB_PATH
               value: /var/lib/ai-factory/tasks.db
             - name: A2A_PEER_URLS
@@ -211,6 +215,8 @@ spec:
               value: {{ $root.Values.agentRuntime.port | quote }}
             - name: LITELLM_BASE_URL
               value: {{ $root.Values.clusterEndpoints.litellmUrl | quote }}
+            - name: MCP_OBSERVABILITY_URL
+              value: "http://mcp-observability.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpObservability.port }}/mcp"
           volumeMounts:
             - name: roles-config
               mountPath: /etc/ai-factory
