@@ -208,5 +208,31 @@ class EngineUnitTests(unittest.TestCase):
             store2.close()
 
 
+    def test_circuit_breaker_halts_excessive_context_tasks(self) -> None:
+        llm_calls = 0
+
+        def fake_llm(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+            nonlocal llm_calls
+            llm_calls += 1
+            return 200, {"choices": [{"message": {"content": "ok", "tool_calls": []}}]}
+
+        executor = AgentExecutor(
+            registry=self.registry,
+            store=self.store,
+            llm_client=LiteLLMClient("http://litellm:4000", transport=fake_llm),
+            mcp_router=MCPToolRouter({}),
+            a2a_client=A2APeerClient("http://runtime:8080"),
+            max_context_tasks=2,
+        )
+        t1 = executor.submit_task("developer", {"contextId": "ctx-loop", "prompt": "step 1"})
+        t2 = executor.submit_task("qa", {"contextId": "ctx-loop", "prompt": "step 2"})
+        t3 = executor.submit_task("developer", {"contextId": "ctx-loop", "prompt": "step 3"})
+        self.assertEqual(t1.state, TaskState.COMPLETED)
+        self.assertEqual(t2.state, TaskState.COMPLETED)
+        self.assertEqual(t3.state, TaskState.INPUT_REQUIRED)
+        self.assertEqual(t3.hitl_gate, "strategic_pivot")
+        self.assertEqual(llm_calls, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

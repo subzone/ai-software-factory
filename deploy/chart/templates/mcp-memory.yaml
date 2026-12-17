@@ -1,0 +1,87 @@
+{{- if .Values.mcpMemory.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-memory
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mcp-memory
+    app.kubernetes.io/component: mcp-memory
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-memory
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" . | nindent 8 }}
+        app.kubernetes.io/name: mcp-memory
+        app.kubernetes.io/component: mcp-memory
+    spec:
+      serviceAccountName: ai-factory-mcp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: mcp-memory
+          image: "{{ .Values.mcpMemory.image.repository }}:{{ .Values.mcpMemory.image.tag }}"
+          imagePullPolicy: {{ .Values.mcpMemory.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.mcpMemory.port }}
+          env:
+            - name: PORT
+              value: {{ .Values.mcpMemory.port | quote }}
+            - name: WEAVIATE_URL
+              value: {{ .Values.clusterEndpoints.weaviateUrl | quote }}
+            - name: MEMORY_DB_PATH
+              value: /var/lib/ai-factory/memory.db
+          volumeMounts:
+            - name: memory-data
+              mountPath: /var/lib/ai-factory
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.mcpMemory.resources | nindent 12 }}
+      volumes:
+        - name: memory-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-memory
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mcp-memory
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mcp-memory
+  ports:
+    - name: http
+      port: {{ .Values.mcpMemory.port }}
+      targetPort: http
+{{- end }}

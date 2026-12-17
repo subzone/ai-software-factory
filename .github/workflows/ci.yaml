@@ -28,9 +28,9 @@ jobs:
           python-version: "3.12"
       - name: Run bootstrap tests
         run: python3 -m unittest discover -s bootstrap/atlassian-setup/tests -p "test_*.py" -v
-      - name: Run agent-runtime tests (incl. MVP & SRE loops)
+      - name: Run agent-runtime tests (incl. MVP, SRE, and full-crew loops)
         env:
-          PYTHONPATH: services/agent-runtime/src:services/mattermost-bridge/src:services/mcp-sandbox/src:services/mcp-observability/src
+          PYTHONPATH: services/agent-runtime/src:services/mattermost-bridge/src:services/mcp-sandbox/src:services/mcp-observability/src:services/mcp-security/src:services/mcp-memory/src
         run: python3 -m unittest discover -s services/agent-runtime/tests -p "test_*.py" -v
       - name: Run mattermost-bridge tests
         env:
@@ -44,3 +44,11 @@ jobs:
         env:
           PYTHONPATH: services/mcp-observability/src
         run: python3 -m unittest discover -s services/mcp-observability/tests -p "test_*.py" -v
+      - name: Run mcp-security tests
+        env:
+          PYTHONPATH: services/mcp-security/src
+        run: python3 -m unittest discover -s services/mcp-security/tests -p "test_*.py" -v
+      - name: Run mcp-memory tests
+        env:
+          PYTHONPATH: services/mcp-memory/src
+        run: python3 -m unittest discover -s services/mcp-memory/tests -p "test_*.py" -v

@@ -38,6 +38,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
     litellm_url = os.environ.get("LITELLM_BASE_URL", "http://litellm.ollama.svc.cluster.local:4000")
     litellm_key = os.environ.get("LITELLM_API_KEY", "")
     bridge_url = os.environ.get("MATTERMOST_BRIDGE_URL", "").strip()
+    max_context_tasks = int(os.environ.get("FACTORY_MAX_CONTEXT_TASKS", "20"))
 
     store = TaskStore(db_path=db_path)
     llm_client = LiteLLMClient(base_url=litellm_url, api_key=litellm_key)
@@ -51,6 +52,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
         mcp_router=mcp_router,
         a2a_client=a2a_client,
         bridge_notifier=notifier,
+        max_context_tasks=max_context_tasks,
     )
 
 

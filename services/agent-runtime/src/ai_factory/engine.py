@@ -51,6 +51,7 @@ class AgentExecutor:
         mcp_router: MCPToolRouter,
         a2a_client: A2APeerClient,
         bridge_notifier: BridgeNotifyFn | None = None,
+        max_context_tasks: int = 20,
     ) -> None:
         self.registry = registry
         self.store = store
@@ -58,6 +59,7 @@ class AgentExecutor:
         self.mcp_router = mcp_router
         self.a2a_client = a2a_client
         self.bridge_notifier = bridge_notifier
+        self.max_context_tasks = max(1, int(max_context_tasks))
 
     def submit_task(self, role_id: str, params: dict[str, Any]) -> TaskRecord:
         role = self._require_role(role_id)
@@ -66,6 +68,28 @@ class AgentExecutor:
         context_id = str(params.get("contextId") or "") or None
         task_id = str(params.get("id") or "") or None
         artifacts = list(params.get("artifacts") or [])
+
+        if context_id:
+            existing = self.store.list_tasks(
+                context_id=context_id, limit=self.max_context_tasks + 1
+            )
+            if len(existing) >= self.max_context_tasks:
+                halted = self.store.create_task(
+                    role=role.role,
+                    action=action,
+                    prompt=prompt,
+                    context_id=context_id,
+                    task_id=task_id,
+                    state=TaskState.INPUT_REQUIRED,
+                    message=(
+                        f"Circuit breaker triggered: context '{context_id}' reached "
+                        f"{self.max_context_tasks} tasks. Human review required."
+                    ),
+                    artifacts=artifacts,
+                    hitl_gate=HITLGateType.STRATEGIC_PIVOT.value,
+                )
+                self._notify(role, halted)
+                return halted
 
         gate = self._resolve_gate(action, role)
         if gate is not None:

@@ -1,0 +1,12 @@
+[project]
+name = "ai-factory-mcp-security"
+version = "0.4.0"
+description = "MCP Streamable HTTP server for secret scanning, SAST, Trivy image scans, Infracost, and LLM quota audits"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+mcp-security = "mcp_security.app:main"

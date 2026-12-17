@@ -1,0 +1,71 @@
+# Standalone Kyverno ClusterPolicy pack for AI Software Factory guardrails.
+# Apply when Kyverno is installed in the cluster.
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-non-root-ai-factory
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: check-run-as-non-root
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["ai-factory", "ai-factory-sandboxes"]
+      validate:
+        message: "All AI Software Factory pods and sandboxes must run with runAsNonRoot: true."
+        pattern:
+          spec:
+            =(securityContext):
+              =(runAsNonRoot): true
+            containers:
+              - =(securityContext):
+                  =(allowPrivilegeEscalation): false
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-sandboxes
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: block-privileged-and-host-access
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+              namespaces: ["ai-factory-sandboxes"]
+      validate:
+        message: "Sandboxes cannot use privileged containers, hostNetwork, hostPID, or hostIPC."
+        pattern:
+          spec:
+            =(hostNetwork): false
+            =(hostPID): false
+            =(hostIPC): false
+            containers:
+              - =(securityContext):
+                  =(privileged): false
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: audit-ai-factory-rbac-changes
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: audit-rbac-mutations
+      match:
+        any:
+          - resources:
+              kinds: ["ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding"]
+              names: ["ai-factory-*"]
+      validate:
+        message: "AI Factory RBAC manifests must only be modified through CODEOWNERS-approved PRs."
+        pattern:
+          metadata:
+            labels:
+              app.kubernetes.io/part-of: ai-software-factory

@@ -1,0 +1,59 @@
+{{- if .Values.maintenance.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ai-factory-weekly-maintenance
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/component: maintenance
+spec:
+  schedule: {{ .Values.maintenance.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        metadata:
+          labels:
+            {{- include "ai-factory.labels" . | nindent 12 }}
+            app.kubernetes.io/component: maintenance
+        spec:
+          serviceAccountName: ai-factory-agent
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+          containers:
+            - name: maintenance-trigger
+              image: python:3.12-slim
+              command:
+                - python3
+                - -c
+                - |
+                  import json, urllib.request
+                  def trigger(url, role, action, prompt):
+                      body = json.dumps({"jsonrpc": "2.0", "id": action, "method": "message/send", "params": {"action": action, "prompt": prompt}}).encode()
+                      req = urllib.request.Request(f"{url}/agents/{role}/a2a", data=body, headers={"Content-Type": "application/json"}, method="POST")
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          print(role, resp.status, resp.read().decode())
+                  trigger("http://ai-factory-ops-sre.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.agentRuntime.port }}", "devops", "weekly_maintenance", "Check dependency/image updates and open PRs if needed.")
+                  trigger("http://ai-factory-exec-product.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.agentRuntime.port }}", "cfo", "weekly_finops_audit", "Run finops_llm_quota_report and publish weekly FinOps summary.")
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 100m
+                  memory: 128Mi
+{{- end }}
