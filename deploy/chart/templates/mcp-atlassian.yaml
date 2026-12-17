@@ -39,6 +39,12 @@ spec:
             - name: http
               containerPort: {{ .Values.mcpAtlassian.port }}
           env:
+            - name: ALLOW_GLOBAL_CRED_FALLBACK
+              value: "true"
+            - name: MCP_ALLOWED_URL_DOMAINS
+              value: "atlassian.net"
+            - name: TOOLSETS
+              value: "all"
             - name: JIRA_URL
               valueFrom:
                 secretKeyRef:
