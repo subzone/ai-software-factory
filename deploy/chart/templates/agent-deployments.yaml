@@ -70,10 +70,6 @@ spec:
               value: "http://mcp-memory.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpMemory.port }}/mcp"
             - name: FACTORY_MAX_CONTEXT_TASKS
               value: {{ $root.Values.circuitBreaker.maxContextTasks | quote }}
-            - name: JIRA_PROJECT_KEY
-              value: {{ $root.Values.atlassian.jiraProjectKey | default "KAN" | quote }}
-            - name: CONFLUENCE_SPACE_KEY
-              value: {{ $root.Values.atlassian.confluenceSpaceKey | default "FACTORY" | quote }}
             - name: FACTORY_DB_PATH
               value: /var/lib/ai-factory/tasks.db
             - name: A2A_PEER_URLS
