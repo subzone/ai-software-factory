@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -84,8 +87,34 @@ class BootstrapAtlassianTests(unittest.TestCase):
         self.assertIn("EXISTS: Confluence space FACTORY", second.actions)
 
     def test_apply_without_credentials_exits_nonzero(self) -> None:
-        rc = main(["--apply"])
+        with patch.dict(os.environ, {}, clear=True):
+            rc = main(["--apply"], load_env=False)
         self.assertEqual(rc, 2)
+
+    def test_main_autoloads_dotenv_file(self) -> None:
+        transport = FakeAtlassianTransport(existing_projects={"KAN"}, existing_spaces={"FACTORY"})
+        seen: list[tuple[str, str, str]] = []
+
+        def fake_factory(base_url: str, email: str, token: str) -> FakeAtlassianTransport:
+            seen.append((base_url, email, token))
+            return transport
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = pathlib.Path(tmpdir) / ".env"
+            env_file.write_text(
+                "ATLASSIAN_BASE_URL=https://example.atlassian.net\n"
+                "ATLASSIAN_EMAIL=bot@example.com\n"
+                "ATLASSIAN_API_TOKEN=tok-123\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                rc = main(
+                    ["--apply", "--project-key", "KAN", "--space-key", "FACTORY"],
+                    transport_factory=fake_factory,
+                    dotenv_path=env_file,
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("https://example.atlassian.net", "bot@example.com", "tok-123")])
 
     def test_default_tree_has_five_top_level_sections(self) -> None:
         self.assertEqual(len(DEFAULT_CONFLUENCE_TREE), 5)

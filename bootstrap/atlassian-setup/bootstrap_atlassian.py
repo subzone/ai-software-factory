@@ -7,6 +7,7 @@ import argparse
 import base64
 import json
 import os
+import pathlib
 import sys
 import urllib.error
 import urllib.parse
@@ -291,10 +292,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def load_dotenv(dotenv_path: pathlib.Path | None = None) -> None:
+    """Populate os.environ from a .env file without overriding existing env vars."""
+    candidates = (
+        [dotenv_path]
+        if dotenv_path is not None
+        else [
+            pathlib.Path.cwd() / ".env",
+            pathlib.Path(__file__).resolve().parents[2] / ".env",
+        ]
+    )
+    for path in candidates:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            clean_key = key.strip()
+            clean_val = value.strip().strip('"').strip("'")
+            if clean_key:
+                os.environ.setdefault(clean_key, clean_val)
+        return
+
+
 def main(
     argv: list[str] | None = None,
     transport_factory: Callable[[str, str, str], AtlassianTransport] = UrllibAtlassianTransport,
+    *,
+    load_env: bool = True,
+    dotenv_path: pathlib.Path | None = None,
 ) -> int:
+    if load_env:
+        load_dotenv(dotenv_path)
+
     args = build_parser().parse_args(argv)
     dry_run = not args.apply
 
