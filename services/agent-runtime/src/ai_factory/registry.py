@@ -81,7 +81,10 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
             idx += 1
             if rest:
                 mapping[key] = _parse_scalar(rest)
-            elif idx < len(lines) and lines[idx][0] > indent:
+            elif idx < len(lines) and (
+                lines[idx][0] > indent
+                or (lines[idx][0] == indent and lines[idx][1].startswith("- "))
+            ):
                 child, idx = parse_block(idx, lines[idx][0])
                 mapping[key] = child
             else:

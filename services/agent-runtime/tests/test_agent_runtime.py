@@ -100,6 +100,38 @@ class AgentRuntimeTests(unittest.TestCase):
         self.assertTrue(gated_resp["result"]["metadata"]["hitl"]["required"])
         self.assertEqual(gated_resp["result"]["metadata"]["hitl"]["gate"], "adr_approval")
 
+    def test_parses_helm_toyaml_unindented_lists(self) -> None:
+        helm_yaml = """roles:
+  ceo:
+    a2a_peers:
+    - cto
+    - cfo
+    allowed_mcps:
+    - atlassian
+    department: exec-product
+    display_name: CEO Agent
+    hitl_gates:
+    - budget_override
+    mattermost_channel: exec-decisions
+    max_turns: 12
+    model_tier: tier-architect
+    skills:
+    - roadmap-prioritization
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+            handle.write(helm_yaml)
+            tmp_path = handle.name
+        try:
+            registry = RoleRegistry.from_yaml(tmp_path)
+            ceo = registry.get("ceo")
+            self.assertIsNotNone(ceo)
+            assert ceo is not None
+            self.assertEqual(ceo.display_name, "CEO Agent")
+            self.assertEqual(ceo.a2a_peers, ("cto", "cfo"))
+            self.assertEqual(ceo.allowed_mcps, ("atlassian",))
+        finally:
+            pathlib.Path(tmp_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

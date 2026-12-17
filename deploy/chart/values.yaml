@@ -54,7 +54,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.0"
+    tag: "0.4.1"
     pullPolicy: IfNotPresent
   port: 8080
   resources:
