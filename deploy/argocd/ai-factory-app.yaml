@@ -14,9 +14,8 @@ spec:
     helm:
       releaseName: ai-factory
       parameters:
-        # Flip to "true" once `ai-factory-secrets` is created with Atlassian credentials
         - name: mcpAtlassian.enabled
-          value: "false"
+          value: "true"
   destination:
     server: https://kubernetes.default.svc
     namespace: ai-factory
