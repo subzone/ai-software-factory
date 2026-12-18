@@ -33,6 +33,8 @@ def _urllib_a2a_post(url: str, payload: dict[str, Any], timeout: int) -> tuple[i
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         return exc.code, {"error": body}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 504, {"error": str(exc)}
 
 
 def parse_peer_urls_env(raw: str) -> dict[str, str]:
@@ -58,7 +60,7 @@ class A2APeerClient:
         default_base_url: str,
         peer_base_urls: dict[str, str] | None = None,
         transport: A2ATransportFn | None = None,
-        timeout: int = 60,
+        timeout: int = 240,
     ) -> None:
         self.default_base_url = default_base_url.rstrip("/")
         env_peers = parse_peer_urls_env(os.environ.get("A2A_PEER_URLS", ""))

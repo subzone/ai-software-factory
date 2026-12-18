@@ -12,6 +12,7 @@ from ai_factory.engine import AgentExecutor
 from ai_factory.llm import LiteLLMClient, LLMError
 from ai_factory.mcp_client import MCPPermissionError, MCPToolRouter, StreamableHttpMCPTransport
 from ai_factory.models import TaskState
+from ai_factory.prompts import build_system_prompt
 from ai_factory.registry import RoleRegistry
 from ai_factory.store import TaskStore
 
@@ -280,6 +281,33 @@ class EngineUnitTests(unittest.TestCase):
                 ("tools/call", "sess-xyz"),
             ],
         )
+
+    def test_prompts_enforce_role_boundaries_and_a2a_pipeline_and_timeout_error(self) -> None:
+        cto = self.registry.get("cto")
+        pm = self.registry.get("product-manager")
+        orch = self.registry.get("pm-orchestrator")
+        dev = self.registry.get("developer")
+        assert cto and pm and orch and dev
+
+        self.assertIn("NEVER write application code", build_system_prompt(cto))
+        self.assertIn("delegate_a2a", build_system_prompt(cto))
+        self.assertIn("target_role='cto'", build_system_prompt(pm))
+        self.assertIn("target_role='developer'", build_system_prompt(orch))
+        self.assertIn("verify_pr", build_system_prompt(dev))
+
+        def timeout_transport(url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+            self.assertEqual(timeout, 240)
+            return 504, {"error": "timed out"}
+
+        client = A2APeerClient("http://agents:8080", transport=timeout_transport)
+        with self.assertRaises(A2ADelegationError):
+            client.delegate(
+                sender=pm,
+                target_role="cto",
+                context_id="ctx-timeout",
+                action="publish_adr",
+                summary="Draft ADR",
+            )
 
 
 if __name__ == "__main__":

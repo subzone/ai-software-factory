@@ -58,7 +58,7 @@ def _urllib_a2a_call(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, 
 
 
 def parse_human_command(text: str) -> tuple[str, str] | None:
-    """Parse '@role <prompt>' or '/factory <role> <prompt>' into (canonical_role, prompt)."""
+    """Parse '@role <prompt>', '!role <prompt>', or '/factory <role> <prompt>' into (canonical_role, prompt)."""
     cleaned = text.strip()
     if not cleaned:
         return None
@@ -67,7 +67,7 @@ def parse_human_command(text: str) -> tuple[str, str] | None:
         alias, prompt = slash_match.group(1).lower(), slash_match.group(2).strip()
         role = ROLE_ALIASES.get(alias)
         return (role, prompt) if role else None
-    mention_match = re.match(r"^@([a-zA-Z0-9_-]+)[:,]?\s+(.+)$", cleaned, flags=re.DOTALL)
+    mention_match = re.match(r"^[@!]([a-zA-Z0-9_-]+)[:,]?\s+(.+)$", cleaned, flags=re.DOTALL)
     if mention_match:
         alias, prompt = mention_match.group(1).lower(), mention_match.group(2).strip()
         role = ROLE_ALIASES.get(alias)

@@ -129,6 +129,8 @@ class BridgeTests(unittest.TestCase):
 
     def test_human_webhook_parses_aliases_and_dispatches_a2a(self) -> None:
         self.assertEqual(parse_human_command("@dev fix login bug"), ("developer", "fix login bug"))
+        self.assertEqual(parse_human_command("!product Draft PRD"), ("product-manager", "Draft PRD"))
+        self.assertEqual(parse_human_command("!dev implement feature"), ("developer", "implement feature"))
         self.assertEqual(parse_human_command("/factory pm plan sprint"), ("pm-orchestrator", "plan sprint"))
         self.assertIsNone(parse_human_command("plain chat message"))
 
