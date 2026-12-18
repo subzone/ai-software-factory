@@ -62,7 +62,7 @@ class LiteLLMClient:
         self,
         base_url: str,
         api_key: str = "",
-        timeout: int = 60,
+        timeout: int = 120,
         max_retries: int = 2,
         backoff_seconds: float = 0.5,
         transport: TransportFn | None = None,

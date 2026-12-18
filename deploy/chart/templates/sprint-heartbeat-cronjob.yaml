@@ -1,0 +1,80 @@
+{{- if .Values.heartbeat.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ai-factory-sprint-heartbeat
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sprint-heartbeat
+spec:
+  schedule: {{ .Values.heartbeat.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 60
+      template:
+        metadata:
+          annotations:
+            sidecar.istio.io/inject: "false"
+          labels:
+            {{- include "ai-factory.labels" . | nindent 12 }}
+            app.kubernetes.io/component: sprint-heartbeat
+        spec:
+          serviceAccountName: ai-factory-agent
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+          containers:
+            - name: heartbeat-trigger
+              image: python:3.12-slim
+              command:
+                - python3
+                - -c
+                - |
+                  import json, time, urllib.request
+                  url = "http://ai-factory-exec-product.{{ .Values.namespace }}.svc.cluster.local:{{ .Values.agentRuntime.port }}/agents/pm-orchestrator/a2a"
+                  prompt = (
+                      "Autonomous sprint heartbeat check (WIP limit={{ .Values.heartbeat.wipLimit }}): "
+                      "1) Inspect Jira project {{ .Values.atlassian.jiraProjectKey | default "KAN" }} (ignoring starter tasks KAN-1, KAN-2, KAN-3) "
+                      "and Confluence space {{ .Values.atlassian.confluenceSpaceKey | default "FACTORY" }} for approved ADRs or Epics lacking implementation tasks. "
+                      "2) Respecting WIP limit {{ .Values.heartbeat.wipLimit }} (count active In Progress tasks), break any unsplit approved ADR/Epic into "
+                      "2-3 small concrete tasks in {{ .Values.atlassian.jiraProjectKey | default "KAN" }} and dispatch the highest-priority To Do task to developer via "
+                      "delegate_a2a(target_role='developer', action='implement_task', ...). "
+                      "3) Check open GitHub PRs in active factory/product repos (such as subzone/decision-intelligence or subzone/smart-factory-erp) "
+                      "and dispatch qa (verify_pr) and security (security_review) via delegate_a2a if reviews are missing. "
+                      "4) If nothing is actionable or WIP limit is full, finish concisely without creating noise."
+                  )
+                  body = json.dumps({
+                      "jsonrpc": "2.0",
+                      "id": "sprint-heartbeat",
+                      "method": "message/send",
+                      "params": {
+                          "action": "sprint_heartbeat",
+                          "contextId": f"heartbeat-{time.strftime('%Y%m%d-%H%M')}",
+                          "prompt": prompt,
+                          "async": True,
+                      },
+                  }).encode()
+                  req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      print("pm-orchestrator", resp.status, resp.read().decode())
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  cpu: 100m
+                  memory: 128Mi
+{{- end }}

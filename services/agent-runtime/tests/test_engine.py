@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import pathlib
 import tempfile
+import threading
+import time
 import unittest
 from typing import Any
 
@@ -308,6 +310,56 @@ class EngineUnitTests(unittest.TestCase):
                 action="publish_adr",
                 summary="Draft ADR",
             )
+
+    def test_async_submit_task_returns_working_and_completes_in_background(self) -> None:
+        done = threading.Event()
+        sent_async: list[dict[str, Any]] = []
+
+        def fake_llm(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+            self.assertEqual(timeout, 120)
+            done.set()
+            return 200, {"choices": [{"message": {"content": "Background work finished.", "tool_calls": []}}]}
+
+        def fake_a2a(url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+            sent_async.append(payload)
+            return 200, {"result": {"id": "t-child", "status": {"state": "working"}}}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = TaskStore(f"{tmpdir}/tasks.db")
+            executor = AgentExecutor(
+                registry=self.registry,
+                store=store,
+                llm_client=LiteLLMClient("http://litellm:4000", transport=fake_llm),
+                mcp_router=MCPToolRouter(endpoints={}),
+                a2a_client=A2APeerClient("http://agents:8080", transport=fake_a2a, async_handoff=True),
+            )
+            pm = self.registry.get("product-manager")
+            assert pm is not None
+            child = executor.a2a_client.delegate(
+                sender=pm,
+                target_role="cto",
+                context_id="ctx-async",
+                action="plan",
+                summary="Review",
+            )
+            self.assertEqual(child["id"], "t-child")
+            self.assertTrue(sent_async[0]["params"]["async"])
+
+            rec = executor.submit_task(
+                "pm-orchestrator",
+                {"action": "sprint_heartbeat", "contextId": "ctx-bg", "prompt": "Check KAN", "async": True},
+            )
+            self.assertEqual(rec.state, TaskState.WORKING)
+            self.assertTrue(done.wait(timeout=2.0))
+            for _ in range(40):
+                stored = store.get_task(rec.task_id)
+                if stored and stored.state == TaskState.COMPLETED:
+                    break
+                time.sleep(0.02)
+            stored = store.get_task(rec.task_id)
+            assert stored is not None
+            self.assertEqual(stored.state, TaskState.COMPLETED)
+            store.close()
 
 
 if __name__ == "__main__":

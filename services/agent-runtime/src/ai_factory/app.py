@@ -43,7 +43,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
     store = TaskStore(db_path=db_path)
     llm_client = LiteLLMClient(base_url=litellm_url, api_key=litellm_key)
     mcp_router = MCPToolRouter(endpoints=default_mcp_endpoints_from_env())
-    a2a_client = A2APeerClient(default_base_url=base_url)
+    a2a_client = A2APeerClient(default_base_url=base_url, async_handoff=True)
     notifier = make_http_bridge_notifier(bridge_url) if bridge_url else None
     return AgentExecutor(
         registry=registry,

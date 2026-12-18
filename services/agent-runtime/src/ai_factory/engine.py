@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import threading
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -121,7 +123,32 @@ class AgentExecutor:
             artifacts=artifacts,
         )
         self._notify(role, record)
+        if bool(params.get("async")):
+            threading.Thread(
+                target=self._run_loop_safe,
+                args=(role, record),
+                daemon=True,
+            ).start()
+            return record
         return self._run_loop(role, record)
+
+    def _run_loop_safe(self, role: RoleConfig, record: TaskRecord) -> None:
+        """Execute _run_loop in a background thread and persist unexpected errors."""
+        try:
+            self._run_loop(role, record)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"Background agent task {record.task_id} ({role.role}) failed: {exc}",
+                file=sys.stderr,
+            )
+            failed = self.store.update_task(
+                record.task_id,
+                state=TaskState.FAILED,
+                message=f"Background execution failed: {exc}",
+                artifacts=record.artifacts,
+                turns_used=record.turns_used,
+            )
+            self._notify(role, failed)
 
     def resume_task(
         self,

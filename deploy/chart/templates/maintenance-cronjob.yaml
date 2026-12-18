@@ -20,6 +20,8 @@ spec:
       activeDeadlineSeconds: 300
       template:
         metadata:
+          annotations:
+            sidecar.istio.io/inject: "false"
           labels:
             {{- include "ai-factory.labels" . | nindent 12 }}
             app.kubernetes.io/component: maintenance
@@ -38,7 +40,7 @@ spec:
                 - |
                   import json, urllib.request
                   def trigger(url, role, action, prompt):
-                      body = json.dumps({"jsonrpc": "2.0", "id": action, "method": "message/send", "params": {"action": action, "prompt": prompt}}).encode()
+                      body = json.dumps({"jsonrpc": "2.0", "id": action, "method": "message/send", "params": {"action": action, "prompt": prompt, "async": True}}).encode()
                       req = urllib.request.Request(f"{url}/agents/{role}/a2a", data=body, headers={"Content-Type": "application/json"}, method="POST")
                       with urllib.request.urlopen(req, timeout=30) as resp:
                           print(role, resp.status, resp.read().decode())
