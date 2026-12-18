@@ -11,6 +11,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 MAX_FINDINGS = 50
@@ -229,23 +230,47 @@ class SecurityFinOpsClient:
             return providers[name]
 
         queries = (
-            ("requests", "sum by (custom_llm_provider) (litellm_requests_metric)"),
-            ("tokens", "sum by (custom_llm_provider) (litellm_total_tokens_metric)"),
-            ("rate_limit_429", 'sum by (custom_llm_provider) (litellm_deployment_failure_responses{status_code="429"})'),
+            (
+                "requests",
+                (
+                    "sum by (model) (litellm_requests_metric_total)",
+                    "sum by (custom_llm_provider) (litellm_requests_metric)",
+                ),
+            ),
+            (
+                "tokens",
+                (
+                    "sum by (model) (litellm_total_tokens_metric_total)",
+                    "sum by (custom_llm_provider) (litellm_total_tokens_metric)",
+                ),
+            ),
+            (
+                "rate_limit_429",
+                (
+                    'sum by (model) (litellm_deployment_failure_responses_total{status_code="429"})',
+                    'sum by (custom_llm_provider) (litellm_deployment_failure_responses{status_code="429"})',
+                ),
+            ),
         )
-        for field_name, promql in queries:
-            url = f"{self.prometheus_url}/api/v1/query?{urllib.parse.urlencode({'query': promql})}"
-            status, body = self._get(url, {"Accept": "application/json"}, 10)
-            if status >= 400 or not isinstance(body, dict):
-                continue
-            for item in (body.get("data") or {}).get("result") or []:
-                prov = str((item.get("metric") or {}).get("custom_llm_provider") or "unknown")
-                val = item.get("value") or [0, "0"]
-                try:
-                    num = float(val[1])
-                except (IndexError, TypeError, ValueError):
-                    num = 0.0
-                _ensure(prov)[field_name] = num
+        for field_name, promql_candidates in queries:
+            for promql in promql_candidates:
+                url = f"{self.prometheus_url}/api/v1/query?{urllib.parse.urlencode({'query': promql})}"
+                status, body = self._get(url, {"Accept": "application/json"}, 10)
+                if status >= 400 or not isinstance(body, dict):
+                    continue
+                results = (body.get("data") or {}).get("result") or []
+                if not results:
+                    continue
+                for item in results:
+                    metric = item.get("metric") or {}
+                    prov = str(metric.get("model") or metric.get("custom_llm_provider") or "unknown")
+                    val = item.get("value") or [0, "0"]
+                    try:
+                        num = float(val[1])
+                    except (IndexError, TypeError, ValueError):
+                        num = 0.0
+                    _ensure(prov)[field_name] = num
+                break
 
         if not providers and self.litellm_url:
             headers = {"Accept": "application/json"}
@@ -260,6 +285,7 @@ class SecurityFinOpsClient:
         provider_list = sorted(providers.values(), key=lambda x: x["provider"])
         throttled = [p["provider"] for p in provider_list if p["rate_limit_429"] > 0]
         return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "providers": provider_list,
             "throttled_providers": throttled,
             "summary": (

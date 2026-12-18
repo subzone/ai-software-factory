@@ -162,6 +162,54 @@ class MCPSecurityTests(unittest.TestCase):
         )
         q_sc = quota["result"]["structuredContent"]
         self.assertEqual(q_sc["throttled_providers"], ["groq"])
+        self.assertIn("generated_at", q_sc)
+
+    def test_finops_quota_report_supports_litellm_total_metrics_by_model(self) -> None:
+        def fake_total_get(url: str, headers: dict[str, str], timeout: int) -> tuple[int, Any]:
+            if "litellm_requests_metric_total" in url:
+                return 200, {
+                    "data": {
+                        "result": [
+                            {"metric": {"model": "qwen/qwen4-35b-a3b"}, "value": [1, "7"]},
+                        ]
+                    }
+                }
+            if "litellm_total_tokens_metric_total" in url:
+                return 200, {
+                    "data": {
+                        "result": [
+                            {"metric": {"model": "qwen/qwen4-35b-a3b"}, "value": [1, "1420"]},
+                        ]
+                    }
+                }
+            return 200, {"data": {"result": []}}
+
+        router = MCPSecurityRouter(
+            SecurityFinOpsClient(
+                prometheus_url="http://prometheus:80",
+                litellm_url="http://litellm:4000",
+                http_get=fake_total_get,
+                which_fn=lambda _: None,
+            )
+        )
+        _, resp = router.handle(
+            "POST",
+            "/mcp",
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "finops_llm_quota_report", "arguments": {}},
+                }
+            ).encode(),
+        )
+        sc = resp["result"]["structuredContent"]
+        self.assertTrue(sc["generated_at"])
+        self.assertEqual(len(sc["providers"]), 1)
+        self.assertEqual(sc["providers"][0]["provider"], "qwen/qwen4-35b-a3b")
+        self.assertEqual(sc["providers"][0]["requests"], 7.0)
+        self.assertEqual(sc["providers"][0]["tokens"], 1420.0)
 
 
 if __name__ == "__main__":
