@@ -502,14 +502,14 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.add_issue("KAN-91")
         self.w.prs.append({"number": 1, "title": "KAN-91", "state": "open", "merged_at": None,
                            "head": {"ref": "feat/kan-91"}, "html_url": f"https://github.com/{REPO}/pull/1",
-                           "mergeable": False, "mergeable_state": "dirty"})
+                           "conflict": True})
         p = self.pipeline()
         p.tick()
         self.w.finish("developer", "done")
         p.tick()  # PR found but conflicting: CI cannot run, so no review yet
         self.assertEqual(self.w.sent[-1]["action"], "resolve_conflicts")
         self.assertFalse([s for s in self.w.sent if s["role"] in ("qa", "security")])
-        self.w.prs[0].update(mergeable=True, mergeable_state="clean")
+        self.w.prs[0]["conflict"] = False
         self.w.finish("developer", "resolved")
         p.tick()
         self.assertEqual({s["role"] for s in self.w.sent[-2:]}, {"qa", "security"})

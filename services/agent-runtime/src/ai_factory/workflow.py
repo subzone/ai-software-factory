@@ -1207,14 +1207,18 @@ class TicketPipeline:
         return pr if isinstance(pr, dict) else {}
 
     def _conflicting(self, item: WorkItem) -> bool:
-        """True when GitHub says the PR cannot merge cleanly (unknown while GitHub computes counts as fine)."""
+        """True when the PR cannot merge cleanly into the base branch.
+
+        The GitHub MCP returns a minimal PR without `mergeable`, so ask GitHub to update the branch: a clean
+        PR gets the latest base (and a fresh CI run), a conflicting one answers with a conflict error.
+        """
         if not item.pr_number:
             return False
         try:
-            pr = self._pr(item)
-        except PipelineError:
-            return False
-        return pr.get("mergeable") is False or str(pr.get("mergeable_state") or "") == "dirty"
+            self._tool("github", "update_pull_request_branch", {**self._owner_repo(item), "pull_number": item.pr_number})
+        except PipelineError as exc:
+            return "conflict" in str(exc).lower()
+        return False
 
     def _checks(self, item: WorkItem) -> tuple[str, str]:
         """CI state of the PR head: success, pending, failure or missing (nothing reported)."""
