@@ -689,6 +689,8 @@ class TicketPipeline:
         return (
             f"Do the product research for Jira epic {ini.key}: {ini.summary}\n\n"
             f"{str(epic.get('description') or '')[:2000]}\n\n"
+            f"Budget: at most 10 web_search and 8 web_fetch calls, then write; publish the page by turn 20 at the "
+            f"latest (pass the whole page body inline in `content`). "
             f"Use web_search (several focused queries) and web_fetch to read the best sources. Cover: the problem "
             f"and who has it, market size and trends, 3-6 existing competitors or alternatives (what they do, "
             f"pricing, gaps), data sources and APIs the product could use (with access terms and cost), legal or "

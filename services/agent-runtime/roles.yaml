@@ -69,7 +69,7 @@ roles:
     department: exec-product
     model_tier: tier-architect
     mattermost_channel: product-and-adr
-    max_turns: 20
+    max_turns: 30
     allowed_mcps:
       - web
       - atlassian

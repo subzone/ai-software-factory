@@ -372,6 +372,45 @@ class ResilienceTests(unittest.TestCase):
         self.assertNotIn("delegate_a2a", offered[0])
         self.assertIn("delegate_a2a", offered[1])
 
+    def test_file_params_hidden_and_approval_guidance_and_wrap_up(self) -> None:
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [
+                    {"name": "confluence_create_page", "description": "Create a page.", "inputSchema": {
+                        "type": "object", "required": ["space_key", "title"],
+                        "properties": {"space_key": {}, "title": {}, "content": {}, "content_file": {}}}},
+                    {"name": "confluence_upload_attachments", "inputSchema": {"type": "object", "properties": {}}},
+                    {"name": "jira_search", "description": "search"},
+                ]}}
+            return 200, {"result": {"ok": True}}
+
+        seen: list[dict[str, Any]] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            seen.append(payload)
+            return 200, _llm_reply(tool_calls=[_tool_call("jira_search", {}, f"c{len(seen)}")])
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        tools, _ = router.list_tools_for_role(self.registry.get("product-manager"))  # type: ignore[arg-type]
+        by_name = {t["function"]["name"]: t["function"] for t in tools}
+        self.assertNotIn("confluence_upload_attachments", by_name)
+        self.assertNotIn("content_file", by_name["confluence_create_page"]["parameters"]["properties"])
+        self.assertIn("inline", by_name["confluence_create_page"]["description"])
+
+        ex = self._executor(fake_llm, router)
+        pm = self.registry.get("product-manager")
+        assert pm is not None
+        rec = self.store.create_task(role="product-manager", action="prd", prompt="write", state=TaskState.WORKING)
+        paused = ex._run_loop(pm, self.store.get_task(rec.task_id))  # type: ignore[arg-type]
+        self.assertEqual(paused.hitl_gate, "strategic_pivot")
+        texts = [m["content"] for m in seen[-1]["messages"] if m["role"] == "user"]
+        self.assertTrue(any("LAST turn" in t for t in texts))
+        self.assertTrue(any("turns left" in t for t in texts))
+
+        seen.clear()
+        ex.resume_task(rec.task_id, decision="approve", reviewer="milenko", feedback="publish now")
+        self.assertIn("[Guidance from milenko]: publish now", seen[0]["messages"][1]["content"])
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:

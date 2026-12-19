@@ -11,6 +11,32 @@ from typing import Any, Callable
 
 from .models import RoleConfig
 
+# Parameters that read files on the MCP server's own disk: agents cannot put files there,
+# so offering them only produces "file does not exist" loops. The content goes inline.
+STRIPPED_TOOL_PARAMS: dict[str, frozenset[str]] = {
+    "confluence_create_page": frozenset({"content_file"}),
+    "confluence_update_page": frozenset({"content_file"}),
+    "confluence_upload_attachment": frozenset({"file_path"}),
+}
+HIDDEN_TOOLS = frozenset({"confluence_upload_attachments"})
+
+
+def _agent_schema(name: str, schema: dict[str, Any] | None) -> dict[str, Any]:
+    schema = dict(schema or {"type": "object", "properties": {}})
+    strip = STRIPPED_TOOL_PARAMS.get(name)
+    if strip:
+        schema["properties"] = {k: v for k, v in (schema.get("properties") or {}).items() if k not in strip}
+        if schema.get("required"):
+            schema["required"] = [r for r in schema["required"] if r not in strip]
+    return schema
+
+
+def _agent_description(name: str, text: str) -> str:
+    if name in STRIPPED_TOOL_PARAMS and "content_file" in STRIPPED_TOOL_PARAMS[name]:
+        return text + " Pass the full page body inline in `content` (Markdown)."
+    return text
+
+
 FORBIDDEN_MCP_TOOLS = frozenset(
     {
         "merge_pr",
@@ -190,7 +216,7 @@ class MCPToolRouter:
             tools = self._fetch_tools(server_name, url)
             for tool in tools:
                 name = str(tool.get("name") or "")
-                if not name or name in FORBIDDEN_MCP_TOOLS:
+                if not name or name in FORBIDDEN_MCP_TOOLS or name in HIDDEN_TOOLS:
                     continue
                 if name in tool_owners:
                     continue
@@ -200,9 +226,9 @@ class MCPToolRouter:
                         "type": "function",
                         "function": {
                             "name": name,
-                            "description": str(tool.get("description") or f"{server_name} tool {name}"),
-                            "parameters": tool.get("inputSchema")
-                            or {"type": "object", "properties": {}},
+                            "description": _agent_description(
+                                name, str(tool.get("description") or f"{server_name} tool {name}")),
+                            "parameters": _agent_schema(name, tool.get("inputSchema")),
                         },
                     }
                 )

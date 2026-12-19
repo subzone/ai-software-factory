@@ -96,6 +96,10 @@ def make_http_bridge_notifier(bridge_url: str, timeout: int = 5) -> BridgeNotify
     return _notify
 
 
+# Turns before the limit at which the agent is told to wrap up and deliver.
+WRAP_UP_TURNS = 3
+
+
 class _WorkerPool:
     """Bounded pool that runs queued task ids; a task id is never queued twice at once."""
 
@@ -301,6 +305,9 @@ class AgentExecutor:
             message=f"Gate '{record.hitl_gate}' approved by {reviewer}; continuing.",
             clear_hitl_gate=True,
         )
+        if feedback.strip():
+            # Guidance given with an approval (e.g. "stop searching, publish now") must reach the agent.
+            record.prompt = f"{record.prompt}\n\n[Guidance from {reviewer}]: {feedback}".strip()
         self._notify(role, record)
         return self._run_loop(role, record)
 
@@ -452,6 +459,14 @@ class AgentExecutor:
             if current is not None and current.state == TaskState.CANCELED:
                 return current  # canceled while running: stop without overwriting the state
             turns += 1
+            left = role.max_turns - turns
+            if left in (WRAP_UP_TURNS, 0) and role.max_turns > WRAP_UP_TURNS + 2:
+                messages.append({"role": "user", "content": (
+                    "This is your LAST turn: do not call more lookup tools. Write your final deliverable now."
+                    if left == 0 else
+                    f"Only {left + 1} turns left. Stop gathering information: produce your deliverable now "
+                    f"(publish the page, open the PR, post the review) and give your final answer."
+                )})
             try:
                 response = self.llm_client.chat_completion(
                     model_tier=role.model_tier,

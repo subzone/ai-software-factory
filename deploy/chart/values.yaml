@@ -60,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.21"
+    tag: "0.4.22"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -369,7 +369,7 @@ roles:
     department: exec-product
     model_tier: tier-architect
     mattermost_channel: product-and-adr
-    max_turns: 20
+    max_turns: 30
     allowed_mcps:
       - web
       - atlassian
