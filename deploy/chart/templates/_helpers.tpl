@@ -77,13 +77,18 @@ emptyDir: {}
 {{- end }}
 {{- end -}}
 
-{{/* SQLite on a ReadWriteOnce volume: never run two pods at once. */}}
+{{/*
+SQLite on a ReadWriteOnce volume: never run two pods at once. Keeps type
+RollingUpdate (switching a live Deployment to Recreate is rejected under
+client-side apply because the old rollingUpdate defaults stay) but with
+maxSurge 0, so the old pod stops before the new one starts.
+*/}}
 {{- define "ai-factory.dataStrategy" -}}
 {{- if .enabled }}
 strategy:
-  type: Recreate
-  # Explicit null so a client-side apply removes the live RollingUpdate
-  # defaults (API rejects rollingUpdate together with Recreate).
-  rollingUpdate: null
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 0
+    maxUnavailable: 1
 {{- end }}
 {{- end -}}
