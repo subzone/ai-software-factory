@@ -22,6 +22,8 @@ class BridgeTests(unittest.TestCase):
             payload: dict[str, Any] | None,
             timeout: int,
         ) -> tuple[int, dict[str, Any]]:
+            if not url.endswith("/api/v4/posts"):
+                return 200, {"id": "ok"}  # channel lookups, pins and edits
             self._post_seq += 1
             assert payload is not None
             self.posts.append({"url": url, "payload": payload})
@@ -54,7 +56,7 @@ class BridgeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.router.threads.close()
 
-    def test_progress_goes_to_thread_and_outcome_to_channel(self) -> None:
+    def test_feed_lines_are_top_level_and_tagged_with_ticket(self) -> None:
         def event(**kw):
             base = {"id": "t9", "contextId": "jira-KAN-8", "channel": "engineering",
                     "display_name": "Developer Agent", "metadata": {"role": "developer"}}
@@ -69,7 +71,8 @@ class BridgeTests(unittest.TestCase):
 
         event(event="progress", progress="opened a pull request · https://github.com/o/r/pull/3")
         prog = self.posts[-1]["payload"]
-        self.assertEqual(prog["root_id"], "post-1")
+        self.assertNotIn("root_id", prog)
+        self.assertIn("`KAN-8`", prog["message"])
         self.assertIn("pull/3", prog["message"])
 
         event(event="status", action="implement_task", summary="Implement KAN-8",
@@ -78,6 +81,15 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("root_id", done)
         self.assertIn("PR #3 opened", done["message"])
         self.assertIn("completed", done["message"])
+
+    def test_board_is_created_pinned_once_then_edited(self) -> None:
+        s1, r1 = self.router.handle("POST", "/board", json.dumps(
+            {"channel": "factory-board", "key": "factory-board", "message": "v1"}).encode())
+        self.assertEqual((s1, r1["updated"]), (200, False))
+        s2, r2 = self.router.handle("POST", "/board", json.dumps(
+            {"channel": "factory-board", "key": "factory-board", "message": "v2"}).encode())
+        self.assertEqual((s2, r2["updated"], r2["post_id"]), (200, True, r1["post_id"]))
+        self.assertEqual(len([p for p in self.posts if p["payload"]["message"].startswith("v")]), 1)
 
     def test_thread_tracking_and_hitl_card_generation(self) -> None:
         status, res1 = self.router.handle(

@@ -58,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.14"
+    tag: "0.4.16"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -121,7 +121,7 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.4.12"
+    tag: "0.4.16"
     pullPolicy: IfNotPresent
   port: 8090
   teamName: my-it-crew
@@ -213,7 +213,13 @@ pipeline:
   department: exec-product
   defaultRepo: subzone/decision-intelligence
   baseBranch: main
-  wipLimit: 2
+  # Up to wipLimit tickets in flight; devSlots of them in development at once.
+  # Reviews do not take a developer slot, so new tickets start while others are reviewed.
+  wipLimit: 6
+  devSlots: 3
+  # Ask the PM to groom the backlog when fewer tickets than this are ready (at most every 30 min).
+  minReady: 2
+  boardChannel: factory-board
   maxFixRounds: 2
   intervalSeconds: 20
   channel: engineering

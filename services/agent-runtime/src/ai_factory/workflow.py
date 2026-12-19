@@ -22,6 +22,16 @@ from typing import Any, Callable
 Transport = Callable[[str, dict[str, Any], int], tuple[int, dict[str, Any]]]
 NotifyFn = Callable[[dict[str, Any]], None]
 HttpGet = Callable[[str, int], tuple[int, dict[str, Any]]]
+BoardFn = Callable[[str, str], None]
+
+GROOM_PROMPT = (
+    "Backlog grooming requested by the ticket pipeline: fewer than {min_ready} tickets are ready. "
+    "Inspect Jira project {project} (ignore starter tasks KAN-1..KAN-4) and Confluence for approved "
+    "ADRs/Epics. Create {min_ready}-3 new small, concrete To Do tasks under the active Epic(s), each with "
+    "acceptance criteria, the target repository written as subzone/<repo> in the description and the "
+    "Epic as parent. Never duplicate existing tickets. Do NOT dispatch developer, qa or security and do "
+    "NOT move tickets: the pipeline picks the new tickets up. Finish with the keys you created."
+)
 
 
 def _urllib_get(url: str, timeout: int) -> tuple[int, dict[str, Any]]:
@@ -134,8 +144,26 @@ class TicketPipeline:
         channel: str = "engineering",
         exclude_keys: frozenset[str] = frozenset(),
         http_get: HttpGet | None = None,
+        dev_slots: int = 3,
+        min_ready: int = 2,
+        groom_interval_seconds: float = 1800.0,
+        board_fn: BoardFn | None = None,
+        board_channel: str = "factory-board",
+        role_names: dict[str, str] | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._get = http_get or _urllib_get
+        self.dev_slots = max(1, dev_slots)
+        self.min_ready = max(0, min_ready)
+        self.groom_interval = groom_interval_seconds
+        self.board_fn = board_fn
+        self.board_channel = board_channel
+        self.role_names = role_names or {}
+        self._clock = clock
+        self._groom_task = ""
+        self._last_groom = 0.0
+        self._last_board = ("", 0.0)
+        self._ready: list[dict[str, Any]] = []
         self.store = store
         self.endpoints = {k: v.rstrip("/") for k, v in mcp_endpoints.items() if v}
         self._mcp = mcp_transport
@@ -179,6 +207,10 @@ class TicketPipeline:
                     item.note = f"waiting: {exc}"[:500]
                     self.store.save(item)
             self._intake()
+            try:
+                self._publish_board()
+            except Exception as exc:  # noqa: BLE001 - the board is best-effort
+                print(f"Board update failed: {exc}", file=sys.stderr)
         finally:
             self._tick_lock.release()
 
@@ -198,19 +230,40 @@ class TicketPipeline:
         return [i for i in issues if i.get("key") and i["key"] not in self.exclude_keys]
 
     def _intake(self) -> None:
-        active = len(self.store.list(ACTIVE_STAGES))
-        if active >= self.wip_limit:
-            return
-        for issue in self._issues('"To Do"'):
-            if active >= self.wip_limit:
-                return
-            if self.store.get(issue["key"]) is not None:
-                continue
+        """Fill free developer slots; reviews run in parallel and do not take a slot."""
+        ready = [t for t in self._issues('"To Do"') if self.store.get(t["key"]) is None]
+        active = self.store.list(ACTIVE_STAGES)
+        developing = sum(1 for w in active if w.stage == "dev")
+        started = 0
+        for issue in ready:
+            if developing >= self.dev_slots or len(active) + started >= self.wip_limit:
+                break
             item = self._new_item(issue)
             self._transition(item.key, "In Progress")
             self._dispatch_dev(item, issue)
             self._notify(item, f"picked up **{item.key}**: {item.summary} → developer (repo `{item.repo}`)")
-            active += 1
+            developing += 1
+            started += 1
+        self._ready = ready[started:]
+        if len(self._ready) < self.min_ready:
+            self._maybe_groom()
+
+    def _maybe_groom(self) -> None:
+        if self._groom_task:
+            state, _ = self._task_state("pm-orchestrator", self._groom_task)
+            if state not in _TASK_DONE and state is not None:
+                return  # grooming in progress
+            self._groom_task = ""
+        if self._clock() - self._last_groom < self.groom_interval:
+            return
+        self._last_groom = self._clock()
+        status, resp = self._a2a(self._a2a_url("pm-orchestrator"), {
+            "jsonrpc": "2.0", "id": "pipeline-groom", "method": "message/send",
+            "params": {"contextId": f"groom-{int(self._last_groom)}", "action": "groom_backlog",
+                       "prompt": GROOM_PROMPT.format(min_ready=self.min_ready, project=self.project),
+                       "fromRole": "pipeline", "async": True},
+        }, 30)
+        self._groom_task = str((resp.get("result") or {}).get("id") or "") if status < 400 else ""
 
     def _adopt(self) -> None:
         """Take over tickets already In Progress / In Review without duplicating work."""
@@ -558,6 +611,107 @@ class TicketPipeline:
             self.notifier({**base, "event": "status", "action": "pipeline",
                            "summary": f"{item.key}: {item.summary}",
                            "status": {"state": state, "message": text}})
+
+    # ----------------------------------------------------------------- live board
+
+    def _working_tasks(self) -> list[dict[str, Any]]:
+        tasks: list[dict[str, Any]] = []
+        for base in sorted(set(self.peer_urls.values()) | {self.default_base_url}):
+            status, resp = self._get(f"{base}/tasks?state=working&limit=50", 10)
+            if status < 400:
+                tasks.extend(resp.get("tasks", []))
+        return tasks
+
+    def _ago(self, iso: str) -> str:
+        try:
+            secs = self._clock() - datetime.fromisoformat(iso).timestamp()
+        except (TypeError, ValueError):
+            return ""
+        return f"{int(secs // 60)}m ago" if secs >= 60 else "just now"
+
+    def _review_marks(self, item: WorkItem) -> str:
+        marks = []
+        for label, role, task in (("QA", "qa", item.qa_task), ("Security", "security", item.sec_task)):
+            state, message = self._task_state(role, task)
+            verdict = _VERDICT_RE.search(message or "")
+            if state not in _TASK_DONE and state is not None:
+                mark = "⏳"
+            elif verdict:
+                mark = "✅" if verdict.group(1).upper() == "APPROVE" else "❌"
+            else:
+                mark = "❔"
+            marks.append(f"{label} {mark}")
+        return " · ".join(marks)
+
+    def render_board(self) -> str:
+        working = self._working_tasks()
+        by_role: dict[str, list[dict[str, Any]]] = {}
+        for t in working:
+            by_role.setdefault(str(t.get("role")), []).append(t)
+        roles = sorted(set(self.peer_urls) | set(by_role))
+        busy = sum(1 for r in roles if by_role.get(r))
+
+        lines = ["#### 🏭 AI Factory · live board", "",
+                 f"**Agents** · {busy}/{len(roles)} busy", "",
+                 "| Agent | Status | Working on | Progress | Last step |", "|---|---|---|---|---|"]
+        for role in roles:
+            name = self.role_names.get(role, role)
+            tasks = by_role.get(role) or []
+            if not tasks:
+                lines.append(f"| {name} | ⚪ idle | | | |")
+                continue
+            for n, t in enumerate(tasks):
+                ctx = str(t.get("contextId") or "")
+                ticket = ctx[5:] if ctx.startswith("jira-") else ctx
+                turns = t.get("turns_used") or 0
+                progress = "queued" if not turns else f"turn {turns}/{t.get('max_turns') or '?'}"
+                if t.get("next_attempt_at"):
+                    progress = f"retrying (attempt {int(t.get('attempts') or 0) + 1})"
+                lines.append(
+                    f"| {name if n == 0 else ''} | {'🟢 busy' if n == 0 else ''} | **{ticket}** "
+                    f"`{t.get('action')}` | {progress} | {t.get('last_step') or ''} |"
+                )
+
+        work = self.store.list()
+        active = [w for w in work if w.stage in ACTIVE_STAGES]
+        developing = sum(1 for w in active if w.stage == "dev")
+        lines += ["", f"**Tickets** · {len(active)} in flight · developer slots {developing}/{self.dev_slots}", "",
+                  "| Ticket | Stage | PR | Updated |", "|---|---|---|---|"]
+        for w in active:
+            if w.stage == "dev":
+                stage = "🛠️ developing" if not w.rounds else f"🛠️ fixing review (round {w.rounds}/{self.max_rounds})"
+            elif w.stage == "review":
+                stage = f"🔍 review · {self._review_marks(w)}"
+            else:
+                stage = "🔀 merging"
+            pr = f"[#{w.pr_number}]({w.pr_url})" if w.pr_number else "—"
+            lines.append(f"| **{w.key}** {w.summary[:60]} | {stage} | {pr} | {self._ago(w.updated_at)} |")
+        if not active:
+            lines.append("| — | idle: waiting for ready tickets | | |")
+
+        blocked = [w for w in work if w.stage == "blocked"]
+        done = [w for w in work if w.stage == "done"][:5]
+        up_next = ", ".join(t["key"] for t in self._ready[:5])
+        if not up_next:
+            up_next = "none (PM is grooming the backlog)" if self._groom_task else "none"
+        lines += ["", f"**Up next:** {up_next}"]
+        if blocked:
+            lines.append("**Blocked (needs you):** " + "; ".join(f"**{w.key}**: {w.note[:120]}" for w in blocked))
+        if done:
+            lines.append("**Recently merged:** " + ", ".join(
+                f"[{w.key} #{w.pr_number}]({w.pr_url})" if w.pr_url else w.key for w in done))
+        return "\n".join(lines)
+
+    def _publish_board(self) -> None:
+        if self.board_fn is None:
+            return
+        body = self.render_board()
+        last_body, last_at = self._last_board
+        if body == last_body and self._clock() - last_at < 300:
+            return
+        stamp = datetime.fromtimestamp(self._clock(), timezone.utc).strftime("%H:%M:%S UTC")
+        self.board_fn(self.board_channel, f"{body}\n\n_updated {stamp}_")
+        self._last_board = (body, self._clock())
 
     def snapshot(self) -> list[dict[str, Any]]:
         return [vars(i) for i in self.store.list()]

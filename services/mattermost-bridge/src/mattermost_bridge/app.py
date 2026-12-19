@@ -137,6 +137,8 @@ class BridgeRouter:
 
         if clean_path == "/events/task":
             return self._handle_task_event(payload)
+        if clean_path == "/board":
+            return self._handle_board(payload)
         if clean_path == "/callbacks/mattermost/action":
             return self._handle_action_callback(payload)
         if clean_path == "/callbacks/mattermost/webhook":
@@ -176,6 +178,22 @@ class BridgeRouter:
         "working": "\u25b6\ufe0f",
     }
 
+    def _handle_board(self, data: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Create once (and pin), then edit in place: one live status post per board key."""
+        channel = str(data.get("channel") or "factory-board")
+        key = str(data.get("key") or channel)
+        message = str(data.get("message") or "")[:16000]
+        post_id = self.threads.get_board(key)
+        if post_id and self.mm.patch_post(post_id, message) < 400:
+            return HTTPStatus.OK, {"ok": True, "post_id": post_id, "updated": True}
+        self.mm.ensure_channel(channel, purpose="Live status of the AI factory: agents, tickets, PRs")
+        post = self.mm.post_message(channel_name=channel, message=message, role_display_name="Factory Board")
+        new_id = str(post.get("id") or "")
+        if new_id:
+            self.mm.pin_post(new_id)
+            self.threads.set_board(key, new_id)
+        return HTTPStatus.OK, {"ok": True, "post_id": new_id, "updated": False}
+
     def _handle_task_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         task_id = str(event.get("id") or "")
         context_id = str(event.get("contextId") or task_id)
@@ -185,11 +203,13 @@ class BridgeRouter:
         hitl = meta.get("hitl") or {}
         channel = str(event.get("channel") or hitl.get("channel") or "engineering")
         root_id = self.threads.get_root_post(context_id)
+        ticket = context_id[5:] if context_id.startswith("jira-") else context_id
+        tag = f"`{ticket}` " if ticket else ""
 
         if event.get("event") == "progress":
-            text = f"\u2022 **{display_name}** {event.get('progress') or ''}"
+            text = f"\u2022 {tag}**{display_name}** {event.get('progress') or ''}"
             post = self.mm.post_message(
-                channel_name=channel, message=text, root_id=root_id, role_display_name=display_name
+                channel_name=channel, message=text, role_display_name=display_name
             )
             post_id = str(post.get("id") or f"post-{task_id}")
             stored_root = self.threads.set_root_post_if_absent(context_id, channel, post_id)
@@ -202,8 +222,7 @@ class BridgeRouter:
         summary = str(event.get("summary") or "").strip()
         icon = self._STATE_ICONS.get(state, "")
         what = f" `{action}`" if action else ""
-        where = f" · `{context_id}`" if context_id and context_id != task_id else ""
-        header = f"{icon} **{display_name}**{what} \u2014 **{state}**{where}".strip()
+        header = f"{icon} {tag}**{display_name}**{what} \u2014 **{state}**".strip()
         footer = f"\n_task `{task_id}`_"
 
         attachments: list[dict[str, Any]] | None = None
@@ -222,17 +241,15 @@ class BridgeRouter:
         elif state in self._CHANNEL_STATES:
             body = status_msg[:3500] + ("\u2026" if len(status_msg) > 3500 else "")
             text = header + (f"\n> {summary[:200]}" if summary else "") + f"\n\n{body}" + footer
-        elif root_id is None:
-            # First post of a work item: becomes the thread root, so say what the work is.
-            text = header + (f"\n> {summary[:300]}" if summary else f"\n{status_msg}") + footer
+        elif state == "working" and status_msg.startswith("Executing"):
+            # A start: say what the work is, in one line.
+            text = f"{header}: {summary[:160] or status_msg}"
         else:
-            text = f"{header}: {status_msg}{footer}"
+            text = f"{header}: {status_msg[:300]}"
 
-        to_channel = state in self._CHANNEL_STATES
         post = self.mm.post_message(
             channel_name=channel,
             message=text,
-            root_id=None if to_channel else root_id,
             role_display_name=display_name,
             attachments=attachments,
         )

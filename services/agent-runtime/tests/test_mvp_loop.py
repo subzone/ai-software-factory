@@ -445,13 +445,9 @@ class MVPLoopIntegrationTests(unittest.TestCase):
                 "kube:POST:/apis/argoproj.io/v1alpha1/namespaces/ai-factory-sandboxes/workflows",
             ],
         )
-        # First post starts the thread; progress and starts reply in it,
-        # outcomes (completed / failed / approval cards) are posted to the channel.
-        self.assertNotIn("root_id", mm_posts[0])
-        outcomes = [p for p in mm_posts[1:] if any(k in p["message"] for k in ("**completed**", "**failed**", "**input-required**"))]
-        self.assertTrue(outcomes)
-        self.assertTrue(all("root_id" not in p for p in outcomes))
-        self.assertTrue(all(p.get("root_id") == "mm-post-1" for p in mm_posts[1:] if p not in outcomes))
+        # Task events form a top-level feed in each agent's channel (no hidden threads).
+        self.assertTrue(all("root_id" not in p for p in mm_posts))
+        self.assertTrue(any("**completed**" in p["message"] for p in mm_posts))
         store.close()
         bridge.threads.close()
 

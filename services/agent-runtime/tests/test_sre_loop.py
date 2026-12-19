@@ -417,10 +417,10 @@ class SRELoopIntegrationTests(unittest.TestCase):
             # First post starts the thread; progress and starts reply in it,
             # outcomes (completed / failed / approval cards) are posted to the channel.
             self.assertNotIn("root_id", mm_posts[0])
-            outcomes = [p for p in mm_posts[1:] if any(k in p["message"] for k in ("**completed**", "**failed**", "**input-required**"))]
-            self.assertTrue(outcomes)
-            self.assertTrue(all("root_id" not in p for p in outcomes))
-            self.assertTrue(all(p.get("root_id") == "sre-post-1" for p in mm_posts[1:] if p not in outcomes))
+            # Incident updates from the bridge stay in the incident thread; agent task
+            # events are top-level feed lines.
+            incident_posts = [p for p in mm_posts[1:] if "RESOLVED" in p["message"] or "FIRING" in p["message"]]
+            self.assertTrue(all(p.get("root_id") == "sre-post-1" for p in incident_posts))
             self.assertIn("RESOLVED", mm_posts[-1]["message"])
         finally:
             store.close()

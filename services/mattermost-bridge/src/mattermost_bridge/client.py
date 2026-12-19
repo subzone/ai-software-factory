@@ -53,6 +53,9 @@ class ThreadStore:
             """
         )
         self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS boards (board_key TEXT PRIMARY KEY, post_id TEXT NOT NULL)"
+        )
+        self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS active_incidents (
                 context_id TEXT PRIMARY KEY,
@@ -87,6 +90,19 @@ class ThreadStore:
                 (context_id, channel_name, post_id),
             )
             return post_id
+
+    def get_board(self, board_key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT post_id FROM boards WHERE board_key = ?", (board_key,)
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def set_board(self, board_key: str, post_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO boards (board_key, post_id) VALUES (?, ?)", (board_key, post_id)
+            )
 
     def is_incident_active(self, context_id: str) -> bool:
         with self._lock:
@@ -182,6 +198,46 @@ class MattermostClient:
         self._channel_ids = dict(channel_ids or {})
         self._transport = transport or _urllib_http
         self._timeout = timeout
+
+    def _auth(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.bot_token:
+            headers["Authorization"] = f"Bearer {self.bot_token}"
+        return headers
+
+    def ensure_channel(self, channel_name: str, purpose: str = "") -> str:
+        """Channel id for a name, creating a public channel if it does not exist yet."""
+        clean = channel_name.lstrip("#")
+        resolved = self.resolve_channel_id(clean)
+        if resolved != clean or not self.bot_token:
+            return resolved
+        status, team = self._transport(
+            "GET", f"{self.base_url}/api/v4/teams/name/{self.team_name}", self._auth(), None, self._timeout
+        )
+        if status >= 400 or not team.get("id"):
+            return clean
+        status, body = self._transport(
+            "POST",
+            f"{self.base_url}/api/v4/channels",
+            self._auth(),
+            {"team_id": team["id"], "name": clean, "display_name": clean.replace("-", " ").title(),
+             "type": "O", "purpose": purpose[:250]},
+            self._timeout,
+        )
+        if 200 <= status < 300 and body.get("id"):
+            self._channel_ids[clean] = str(body["id"])
+            return self._channel_ids[clean]
+        return clean
+
+    def patch_post(self, post_id: str, message: str) -> int:
+        status, _ = self._transport(
+            "PUT", f"{self.base_url}/api/v4/posts/{post_id}/patch", self._auth(),
+            {"message": message}, self._timeout,
+        )
+        return status
+
+    def pin_post(self, post_id: str) -> None:
+        self._transport("POST", f"{self.base_url}/api/v4/posts/{post_id}/pin", self._auth(), None, self._timeout)
 
     def resolve_channel_id(self, channel_name: str) -> str:
         clean = channel_name.lstrip("#")

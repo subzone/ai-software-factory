@@ -113,6 +113,7 @@ class TicketPipelineTests(unittest.TestCase):
             peer_urls={"developer": "http://eng", "qa": "http://eng", "security": "http://eng"},
             default_base_url="http://exec", notifier=self.w.events.append, default_repo=REPO,
             auto_merge=True, auto_merge_repos=frozenset({REPO}), exclude_keys=frozenset({"KAN-1"}),
+            min_ready=0,
         )
         defaults.update(kw)
         return TicketPipeline(**defaults)
@@ -227,6 +228,39 @@ class TicketPipelineTests(unittest.TestCase):
         p.tick()
         self.assertEqual(self.store.get("KAN-40").stage, "blocked")  # type: ignore[union-attr]
         self.assertTrue(any("needs a human" in c for _, c in self.w.comments))
+
+    def test_dev_slots_reviews_run_in_parallel_and_grooming_when_backlog_low(self) -> None:
+        for n in range(60, 66):
+            self.w.add_issue(f"KAN-{n}")
+        boards: list[tuple[str, str]] = []
+        clock = [10_000.0]
+        p = self.pipeline(wip_limit=6, dev_slots=2, min_ready=2, board_fn=lambda c, m: boards.append((c, m)),
+                          clock=lambda: clock[0])
+        p.tick()
+        self.assertEqual([s["role"] for s in self.w.sent], ["developer", "developer"])  # 2 dev slots
+        # KAN-60 reaches review: its slot frees up, so the next ticket starts while QA/security work.
+        self.w.branches_with_commits.update({"feat/kan-60", "feat/kan-61"})
+        self.w.finish("developer", "done")
+        p.tick()
+        roles = [s["role"] for s in self.w.sent]
+        self.assertEqual(roles.count("developer"), 3)
+        self.assertIn("qa", roles)
+        self.assertNotIn("pm-orchestrator", roles)  # 3 tickets still ready
+        # Board shows tickets, slots and what is next.
+        channel, board = boards[-1]
+        self.assertEqual(channel, "factory-board")
+        self.assertIn("developer slots 2/2", board)
+        self.assertIn("KAN-60", board)
+        self.assertIn("Up next:", board)
+        # Drain the backlog below min_ready: the PM is asked to groom, once per interval.
+        for n in range(63, 66):
+            self.w.issues[f"KAN-{n}"]["status"]["name"] = "Done"
+        p.tick()
+        p.tick()
+        self.assertEqual([s["role"] for s in self.w.sent].count("pm-orchestrator"), 1)  # once, not every tick
+        groom = [t for t in self.w.tasks.values() if t["role"] == "pm-orchestrator"]
+        self.assertEqual(len(groom), 1)
+        self.assertIn("Backlog grooming", groom[0]["summary"])
 
     def test_failing_checks_send_fixes(self) -> None:
         self.w.add_issue("KAN-50")

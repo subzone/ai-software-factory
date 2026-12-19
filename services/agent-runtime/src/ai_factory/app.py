@@ -6,6 +6,8 @@ import json
 import os
 import pathlib
 import uuid
+import urllib.request
+import urllib.error
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -31,6 +33,15 @@ def load_registry_from_env() -> RoleRegistry:
     roles_env = os.environ.get("FACTORY_ROLES", "").strip()
     active_roles = [r.strip() for r in roles_env.split(",") if r.strip()] if roles_env else None
     return RoleRegistry.from_yaml(default_roles_path(), active_roles=active_roles)
+
+
+def _last_step(artifacts: list[Any]) -> str:
+    for art in reversed(artifacts or []):
+        if isinstance(art, dict) and art.get("type") in ("tool_result", "tool_error", "a2a_handoff"):
+            if art["type"] == "a2a_handoff":
+                return f"handoff to {art.get('to')}"
+            return f"{art.get('tool')}{' (error)' if art['type'] == 'tool_error' else ''}"
+    return ""
 
 
 def _env_int(name: str, default: int) -> int:
@@ -155,6 +166,8 @@ class FactoryRouter:
                         "state": r.state.value,
                         "message": r.message[:300],
                         "summary": r.prompt[:200],
+                        "max_turns": getattr(self.registry.get(r.role), "max_turns", None),
+                        "last_step": _last_step(r.artifacts),
                         "turns_used": r.turns_used,
                         "attempts": r.attempts,
                         "next_attempt_at": r.next_attempt_at,
@@ -386,6 +399,29 @@ def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
         return frozenset(x.strip() for x in os.environ.get(name, "").split(",") if x.strip())
 
     db_dir = os.path.dirname(os.environ.get("FACTORY_DB_PATH", "") or "")
+    role_names: dict[str, str] = {}
+    try:
+        all_roles = RoleRegistry.from_yaml(default_roles_path())
+        role_names = {r: all_roles.get(r).display_name.replace(" Agent", "") for r in all_roles.role_ids}  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - names are cosmetic
+        pass
+    bridge = os.environ.get("MATTERMOST_BRIDGE_URL", "").rstrip("/")
+
+    def post_board(channel: str, message: str) -> None:
+        if not bridge:
+            return
+        req = urllib.request.Request(
+            f"{bridge}/board",
+            data=json.dumps({"channel": channel, "key": "factory-board", "message": message}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10):
+                return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return
+
     return TicketPipeline(
         store=PipelineStore(os.path.join(db_dir, "pipeline.db") if db_dir else ":memory:"),
         mcp_endpoints=dict(executor.mcp_router.endpoints),
@@ -403,6 +439,12 @@ def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
         auto_merge_repos=_csv("FACTORY_AUTO_MERGE_REPOS"),
         channel=os.environ.get("FACTORY_PIPELINE_CHANNEL", "engineering"),
         exclude_keys=_csv("FACTORY_PIPELINE_EXCLUDE"),
+        dev_slots=_env_int("FACTORY_PIPELINE_DEV_SLOTS", 3),
+        min_ready=_env_int("FACTORY_PIPELINE_MIN_READY", 2),
+        groom_interval_seconds=_env_float("FACTORY_PIPELINE_GROOM_INTERVAL_SECONDS", 1800.0),
+        board_fn=post_board,
+        board_channel=os.environ.get("FACTORY_BOARD_CHANNEL", "factory-board"),
+        role_names=role_names,
     )
 
 
