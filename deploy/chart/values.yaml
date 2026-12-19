@@ -68,7 +68,8 @@ agentRuntime:
   env:
     LLM_TIMEOUT_SECONDS: "300"
     LLM_MAX_RETRIES: "1"
-    FACTORY_WORKERS: "2"
+    # Developer, QA and security share the engineering runtime; tasks mostly wait on the LLM.
+    FACTORY_WORKERS: "6"
     FACTORY_TASK_MAX_ATTEMPTS: "5"
   resources:
     requests:
@@ -214,7 +215,7 @@ pipeline:
   baseBranch: main
   wipLimit: 2
   maxFixRounds: 2
-  intervalSeconds: 60
+  intervalSeconds: 20
   channel: engineering
   excludeKeys: [KAN-1, KAN-2, KAN-3, KAN-4]
   autoMerge:
