@@ -6,7 +6,7 @@ import json
 import unittest
 from typing import Any
 
-from ai_factory.workflow import PipelineStore, TicketPipeline
+from ai_factory.workflow import Initiative, PipelineStore, TicketPipeline
 
 REPO = "subzone/decision-intelligence"
 
@@ -497,6 +497,60 @@ class TicketPipelineTests(unittest.TestCase):
         self.assertIn("no CI result", item.note)
         self.assertEqual(self.w.merged, [])
 
+
+    def test_conflicting_pr_goes_to_developer_before_review(self) -> None:
+        self.w.add_issue("KAN-91")
+        self.w.prs.append({"number": 1, "title": "KAN-91", "state": "open", "merged_at": None,
+                           "head": {"ref": "feat/kan-91"}, "html_url": f"https://github.com/{REPO}/pull/1",
+                           "mergeable": False, "mergeable_state": "dirty"})
+        p = self.pipeline()
+        p.tick()
+        self.w.finish("developer", "done")
+        p.tick()  # PR found but conflicting: CI cannot run, so no review yet
+        self.assertEqual(self.w.sent[-1]["action"], "resolve_conflicts")
+        self.assertFalse([s for s in self.w.sent if s["role"] in ("qa", "security")])
+        self.w.prs[0].update(mergeable=True, mergeable_state="clean")
+        self.w.finish("developer", "resolved")
+        p.tick()
+        self.assertEqual({s["role"] for s in self.w.sent[-2:]}, {"qa", "security"})
+
+    def test_unblock_work_item_reviews_again_with_fresh_counters(self) -> None:
+        self.w.add_issue("KAN-92")
+        p = self.pipeline()
+        p.tick()
+        self.w.branches_with_commits.add("feat/kan-92")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.finish("security", "VERDICT: APPROVE")
+        for _ in range(3):  # QA never gives a verdict -> re-asked twice, then blocked
+            self.w.finish("qa", "I need more information", state="input-required")
+            p.tick()
+        item = self.store.get("KAN-92")
+        assert item is not None
+        self.assertEqual(item.stage, "blocked")
+        with self.assertRaises(Exception):
+            p.unblock("KAN-404")
+        self.assertEqual(p.unblock("KAN-92"), {"key": "KAN-92", "stage": "review"})
+        item = self.store.get("KAN-92")
+        assert item is not None
+        self.assertEqual((item.retries, item.rounds, item.note), (0, 0, ""))
+        fresh = self.w.sent[-2:]
+        self.assertEqual({s["role"] for s in fresh}, {"qa", "security"})
+        self.assertFalse(any("RE-REVIEW" in s["prompt"] for s in fresh))
+        with self.assertRaises(Exception):
+            p.unblock("KAN-92")  # no longer blocked
+
+    def test_unblock_epic_restarts_the_review_named_in_the_block(self) -> None:
+        self.w.add_epic("KAN-95")
+        p = self.pipeline()
+        self.store.save_initiative(Initiative(key="KAN-95", summary="Epic", stage="blocked", rounds=2,
+                                              note="ADR changes requested after 2 revisions",
+                                              prd_url="https://wiki/prd", adr_url="https://wiki/adr"))
+        self.assertEqual(p.unblock("KAN-95")["stage"], "adr_review")
+        ini = self.store.get_initiative("KAN-95")
+        assert ini is not None
+        self.assertEqual((ini.stage, ini.rounds), ("adr_review", 0))
+        self.assertEqual(self.w.last("security")["action"], "threat_model_adr")
 
 if __name__ == "__main__":
     unittest.main()

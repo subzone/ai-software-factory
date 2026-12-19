@@ -142,6 +142,19 @@ class FactoryRouter:
             if self.pipeline is None:
                 return HTTPStatus.NOT_FOUND, {"error": "Pipeline not enabled on this runtime"}
             return HTTPStatus.OK, {"work_items": self.pipeline.snapshot()}
+        if len(parts) == 3 and parts[0] == "pipeline" and parts[2] == "unblock":
+            if method != "POST":
+                return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
+            if self.pipeline is None:
+                return HTTPStatus.NOT_FOUND, {"error": "Pipeline not enabled on this runtime"}
+            try:
+                args = json.loads(body or b"{}") if body else {}
+            except json.JSONDecodeError:
+                return HTTPStatus.BAD_REQUEST, {"error": "Body must be JSON"}
+            try:
+                return HTTPStatus.OK, self.pipeline.unblock(parts[1].upper(), str(args.get("stage") or ""))
+            except Exception as exc:  # noqa: BLE001 - PipelineError and dispatch failures go back to the caller
+                return HTTPStatus.CONFLICT, {"error": str(exc)}
         if parts == ["tasks"]:
             if method != "GET":
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}

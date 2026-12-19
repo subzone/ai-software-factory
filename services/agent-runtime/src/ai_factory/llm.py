@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -26,6 +27,13 @@ class LLMTransientError(LLMError):
 # Marker for tool arguments that were not valid JSON (usually cut off at the output limit).
 TRUNCATED_ARGS = "__unparsed_arguments__"
 RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+# Some providers answer an outage of one model with a 400 (NVIDIA: "DEGRADED function cannot be
+# invoked"). That is not the caller's fault: retry later like a 503.
+PROVIDER_UNAVAILABLE_RE = re.compile(r"DEGRADED|cannot be invoked|temporarily unavailable|overloaded", re.I)
+
+
+def _retryable(status: int, text: str) -> bool:
+    return status in RETRYABLE_STATUSES or (status == 400 and bool(PROVIDER_UNAVAILABLE_RE.search(text)))
 
 
 @dataclass(frozen=True)
@@ -175,13 +183,13 @@ class LiteLLMClient:
             last_status = status
             retry_after = self._retry_after(body)
             last_err = f"HTTP {status}: {self._error_text(body)}"
-            if status in RETRYABLE_STATUSES and attempt < self.max_retries:
+            if _retryable(status, last_err) and attempt < self.max_retries:
                 delay = retry_after if retry_after is not None else self.backoff_seconds * (2**attempt)
                 self._sleep(min(self.max_backoff_seconds, delay))
                 continue
             break
         message = f"LiteLLM request failed for tier '{model_tier}': {last_err}"
-        if last_status in RETRYABLE_STATUSES:
+        if _retryable(last_status, last_err):
             raise LLMTransientError(message, retry_after=retry_after)
         raise LLMError(message)
 

@@ -1064,6 +1064,10 @@ class TicketPipeline:
         self.store.save(item)
 
     def _start_reviews(self, item: WorkItem) -> None:
+        if self._conflicting(item):
+            # GitHub runs no pull_request CI on a conflicting PR, so QA would never see a test result.
+            self._resolve_conflicts(item, "GitHub reports merge conflicts, so CI cannot run on this PR")
+            return
         item.stage, item.retries = "review", 0
         self.store.save(item)
         self._transition(item.key, "In Review")
@@ -1201,6 +1205,16 @@ class TicketPipeline:
     def _pr(self, item: WorkItem) -> dict[str, Any]:
         pr = self._tool("github", "get_pull_request", {**self._owner_repo(item), "pull_number": item.pr_number})
         return pr if isinstance(pr, dict) else {}
+
+    def _conflicting(self, item: WorkItem) -> bool:
+        """True when GitHub says the PR cannot merge cleanly (unknown while GitHub computes counts as fine)."""
+        if not item.pr_number:
+            return False
+        try:
+            pr = self._pr(item)
+        except PipelineError:
+            return False
+        return pr.get("mergeable") is False or str(pr.get("mergeable_state") or "") == "dirty"
 
     def _checks(self, item: WorkItem) -> tuple[str, str]:
         """CI state of the PR head: success, pending, failure or missing (nothing reported)."""
@@ -1386,6 +1400,52 @@ class TicketPipeline:
         stamp = datetime.fromtimestamp(self._clock(), timezone.utc).strftime("%H:%M:%S UTC")
         self.board_fn(self.board_channel, f"{body}\n\n_updated {stamp}_")
         self._last_board = (body, self._clock())
+
+    UNBLOCK_EPIC_STAGES = ("prd_review", "adr_review", "building")
+
+    def unblock(self, key: str, stage: str = "") -> dict[str, Any]:
+        """A human sends a blocked ticket or epic back into the pipeline with fresh round counters.
+
+        Work item with a PR: full re-review (kept approvals stay; conflicts go to the developer first).
+        Work item without a PR: back to the developer. Epic: restart a review stage (inferred from the
+        block reason, or given as `stage`).
+        """
+        if not self._tick_lock.acquire(timeout=120):
+            raise PipelineError("pipeline is busy; try again")
+        try:
+            item = self.store.get(key)
+            if item is not None:
+                if item.stage != "blocked":
+                    raise PipelineError(f"{key} is not blocked (stage {item.stage})")
+                reason = item.note
+                item.rounds, item.retries, item.note, item.fix_kind = 0, 0, "", ""
+                item.feedback = "{}"
+                self.store.save(item)
+                if item.pr_number:
+                    self._start_reviews(item)
+                else:
+                    self._dispatch_dev(item, None)
+                self._notify(item, f"unblocked by a human (was: {reason[:150]}) → {item.stage}")
+                return {"key": key, "stage": item.stage}
+            ini = self.store.get_initiative(key)
+            if ini is None:
+                raise PipelineError(f"{key} is not in the pipeline")
+            if ini.stage != "blocked":
+                raise PipelineError(f"{key} is not blocked (stage {ini.stage})")
+            target = stage or ("adr_review" if "ADR" in ini.note else "prd_review" if "PRD" in ini.note else "")
+            if target not in self.UNBLOCK_EPIC_STAGES:
+                raise PipelineError(f"say which stage to restart {key} at: one of {', '.join(self.UNBLOCK_EPIC_STAGES)}")
+            reason = ini.note
+            ini.stage, ini.rounds, ini.retries, ini.note, ini.task_a, ini.task_b = target, 0, 0, "", "", ""
+            self.store.save_initiative(ini)
+            if target == "prd_review":
+                self._start_prd_review(ini)
+            elif target == "adr_review":
+                self._start_adr_review(ini)
+            self._epic_notify(ini, f"unblocked by a human (was: {reason[:150]}) → {target}")
+            return {"key": key, "stage": target}
+        finally:
+            self._tick_lock.release()
 
     def snapshot(self) -> list[dict[str, Any]]:
         return [vars(i) for i in self.store.list()]

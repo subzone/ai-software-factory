@@ -98,6 +98,20 @@ def make_http_bridge_notifier(bridge_url: str, timeout: int = 5) -> BridgeNotify
 
 # Turns before the limit at which the agent is told to wrap up and deliver.
 WRAP_UP_TURNS = 3
+# Tools an agent uses to post its review. Reviewers often write the findings there and end with a bare
+# 'VERDICT: ...' line; the pipeline passes the final answer on as feedback, so the posted body is kept.
+REVIEW_POST_TOOLS = frozenset({
+    "create_pull_request_review", "create_and_submit_pull_request_review", "add_issue_comment",
+    "add_comment_to_pending_review", "jira_add_comment", "confluence_add_comment",
+})
+_VERDICT_LINE_RE = re.compile(r"^.*VERDICT:.*$", re.M | re.I)
+
+
+def with_posted_findings(final: str, posted: str) -> str:
+    """Final answer plus the posted review body when the answer itself carries no findings."""
+    if not posted.strip() or len(_VERDICT_LINE_RE.sub("", final or "").strip()) >= 200:
+        return final
+    return f"{(final or '').strip()}\n\nFindings posted with the review:\n{posted.strip()[:6000]}"
 
 
 class _WorkerPool:
@@ -453,6 +467,7 @@ class AgentExecutor:
         ]
         artifacts = list(record.artifacts)
         turns = record.turns_used
+        posted_review = ""
 
         while turns < role.max_turns:
             current = self.store.get_task(record.task_id)
@@ -491,17 +506,18 @@ class AgentExecutor:
                 return failed
 
             if not response.tool_calls:
+                final = with_posted_findings(response.content or "", posted_review)
                 artifacts.append(
                     {
                         "type": "summary",
                         "role": role.role,
-                        "text": response.content,
+                        "text": final,
                     }
                 )
                 completed = self.store.update_task(
                     record.task_id,
                     state=TaskState.COMPLETED,
-                    message=response.content or f"{role.display_name} completed task.",
+                    message=final or f"{role.display_name} completed task.",
                     artifacts=artifacts,
                     turns_used=turns,
                     clear_next_attempt=True,
@@ -554,6 +570,8 @@ class AgentExecutor:
                     )})
                     artifacts.append({"type": "tool_result", "tool": tc.name, "preview": "arguments truncated"})
                 else:
+                    if tc.name in REVIEW_POST_TOOLS:
+                        posted_review = str(tc.arguments.get("body") or tc.arguments.get("comment") or posted_review)
                     tool_output = self._execute_tool(
                         role=role,
                         record=record,

@@ -13,7 +13,7 @@ from typing import Any
 from ai_factory.a2a_client import A2APeerClient
 from ai_factory.app import FactoryRouter
 from ai_factory.engine import RESUME_NOTE, AgentExecutor
-from ai_factory.llm import LiteLLMClient, LLMTransientError
+from ai_factory.llm import LiteLLMClient, LLMError, LLMTransientError
 from ai_factory.mcp_client import MCPError, MCPToolRouter, StreamableHttpMCPTransport
 from ai_factory.models import TaskState
 from ai_factory.registry import RoleRegistry
@@ -439,6 +439,41 @@ class ResilienceTests(unittest.TestCase):
         tool_msgs = [m for m in seen[1]["messages"] if m["role"] == "tool"]
         self.assertIn("cut off", tool_msgs[0]["content"])
         self.assertEqual(self.store.get_task(rec.task_id).state, TaskState.COMPLETED)  # type: ignore[union-attr]
+
+    def test_provider_outage_400_is_transient(self) -> None:
+        def degraded(url, headers, payload, timeout):
+            return 400, {"error": {"message": "Error code: 400 - DEGRADED function cannot be invoked"}}
+
+        client = LiteLLMClient("http://litellm:4000", transport=degraded, max_retries=1, sleep_fn=lambda s: None)
+        with self.assertRaises(LLMTransientError):
+            client.chat_completion(model_tier="tier-architect", messages=[])
+
+        def bad(url, headers, payload, timeout):
+            return 400, {"error": {"message": "messages: field required"}}
+
+        client = LiteLLMClient("http://litellm:4000", transport=bad, max_retries=1, sleep_fn=lambda s: None)
+        with self.assertRaises(LLMError) as ctx:
+            client.chat_completion(model_tier="tier-architect", messages=[])
+        self.assertNotIsInstance(ctx.exception, LLMTransientError)
+
+    def test_bare_verdict_carries_the_findings_posted_on_the_pr(self) -> None:
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "create_pull_request_review", "description": "review"}]}}
+            return 200, {"result": {"ok": True}}
+
+        replies = iter([
+            _llm_reply(tool_calls=[_tool_call("create_pull_request_review", {
+                "owner": "o", "repo": "r", "pullNumber": 6, "event": "COMMENT",
+                "body": "Blocking: services/test_metrics.py imports `dashboard_api` top-level; use package imports."})]),
+            _llm_reply("VERDICT: REQUEST_CHANGES"),
+        ])
+        router = MCPToolRouter(endpoints={"github": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(lambda u, h, p, t: (200, next(replies)), router)
+        rec = ex.submit_task("qa", {"prompt": "review PR 6", "fromRole": "pipeline"})
+        msg = self.store.get_task(rec.task_id).message  # type: ignore[union-attr]
+        self.assertTrue(msg.startswith("VERDICT: REQUEST_CHANGES"))
+        self.assertIn("package imports", msg)
 
     def test_rate_gate_paces_model_calls(self) -> None:
         from ai_factory.llm import RateGate
