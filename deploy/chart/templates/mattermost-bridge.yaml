@@ -1,5 +1,5 @@
 {{- if .Values.mattermostBridge.enabled }}
-{{ include "ai-factory.dataPvc" (dict "root" $ "name" "mattermost-bridge-data" "persistence" .Values.mattermostBridge.persistence) }}
+{{ include "ai-factory.dataPvc" (dict "root" $ "name" "mattermost-bridge-data" "persistence" .Values.mattermostBridge.persistence "wave" "2") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

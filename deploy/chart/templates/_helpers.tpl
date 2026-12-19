@@ -38,7 +38,9 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 
 {{/*
 Persistent data volume for a single-writer SQLite workload.
-Args: dict "root" $ "name" <pvc-name> "persistence" <persistence values>
+Args: dict "root" $ "name" <pvc-name> "persistence" <persistence values> "wave" <sync wave>
+The PVC must share its consumer's sync wave: local-path binds only once a pod
+uses it (WaitForFirstConsumer), so an earlier wave would wait on it forever.
 */}}
 {{- define "ai-factory.dataPvc" -}}
 {{- if .persistence.enabled }}
@@ -48,7 +50,7 @@ metadata:
   name: {{ .name }}
   namespace: {{ .root.Values.namespace }}
   annotations:
-    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/sync-wave: {{ .wave | quote }}
     # Task/thread state lives here: never let a prune delete it.
     argocd.argoproj.io/sync-options: Prune=false
     helm.sh/resource-policy: keep

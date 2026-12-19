@@ -1,7 +1,7 @@
 {{- $root := . -}}
 {{- range $deptName, $dept := .Values.agentRuntime.departments }}
 {{- if $dept.enabled }}
-{{ include "ai-factory.dataPvc" (dict "root" $root "name" (printf "ai-factory-%s-data" $deptName) "persistence" $root.Values.agentRuntime.persistence) }}
+{{ include "ai-factory.dataPvc" (dict "root" $root "name" (printf "ai-factory-%s-data" $deptName) "persistence" $root.Values.agentRuntime.persistence "wave" "3") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -178,7 +178,7 @@ spec:
 {{- end }}
 {{- end }}
 {{- range $roleName, $cfg := .Values.agentRuntime.dedicatedDeployments }}
-{{ include "ai-factory.dataPvc" (dict "root" $root "name" (printf "ai-factory-role-%s-data" $roleName) "persistence" $root.Values.agentRuntime.persistence) }}
+{{ include "ai-factory.dataPvc" (dict "root" $root "name" (printf "ai-factory-role-%s-data" $roleName) "persistence" $root.Values.agentRuntime.persistence "wave" "3") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
