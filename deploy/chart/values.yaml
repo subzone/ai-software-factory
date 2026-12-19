@@ -60,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.23"
+    tag: "0.4.24"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -86,6 +86,10 @@ agentRuntime:
     exec-product:
       enabled: true
       replicas: 1
+      # Model calls per minute / in flight from this runtime. The three runtimes share one free
+      # NVIDIA key (about 40 requests a minute): keep the sum of llmRpm under that.
+      llmRpm: 12
+      llmConcurrency: 2
       serviceAccount: ai-factory-agent
       roles:
         - ceo
@@ -97,6 +101,8 @@ agentRuntime:
     engineering:
       enabled: true
       replicas: 1
+      llmRpm: 20
+      llmConcurrency: 3
       serviceAccount: ai-factory-sandbox-launcher
       roles:
         - developer
@@ -105,6 +111,8 @@ agentRuntime:
     ops-sre:
       enabled: true
       replicas: 1
+      llmRpm: 6
+      llmConcurrency: 1
       serviceAccount: ai-factory-sre
       roles:
         - devops

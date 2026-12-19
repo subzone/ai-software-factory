@@ -440,6 +440,31 @@ class ResilienceTests(unittest.TestCase):
         self.assertIn("cut off", tool_msgs[0]["content"])
         self.assertEqual(self.store.get_task(rec.task_id).state, TaskState.COMPLETED)  # type: ignore[union-attr]
 
+    def test_rate_gate_paces_model_calls(self) -> None:
+        from ai_factory.llm import RateGate
+
+        now = [100.0]
+        slept: list[float] = []
+
+        def sleep(sec: float) -> None:
+            slept.append(round(sec, 3))
+            now[0] += sec
+
+        gate = RateGate(rpm=30, concurrency=1, clock=lambda: now[0], sleep_fn=sleep)
+        calls: list[float] = []
+
+        def transport(url, headers, payload, timeout):
+            calls.append(now[0])
+            return 200, _llm_reply("ok")
+
+        client = LiteLLMClient("http://litellm:4000", transport=transport, sleep_fn=lambda s: None, rate_gate=gate)
+        for _ in range(3):
+            client.chat_completion(model_tier="tier-fast-ops", messages=[{"role": "user", "content": "x"}])
+        self.assertEqual(calls, [100.0, 102.0, 104.0])  # 30 a minute = one every 2 seconds
+        self.assertEqual(slept, [2.0, 2.0])
+        self.assertTrue(gate._slots.acquire(blocking=False))  # slot released after each call
+        gate._slots.release()
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -73,6 +74,38 @@ def _urllib_post_json(
         return 504, {"error": str(exc)}
 
 
+class RateGate:
+    """Paces model calls from this runtime: at most `rpm` request starts per minute and
+    `concurrency` calls in flight. The free NVIDIA tier answers bursts with 429s, which LiteLLM
+    turns into minutes of retries and fallbacks and the agent into a timeout."""
+
+    def __init__(self, rpm: int = 0, concurrency: int = 0,
+                 clock: Callable[[], float] = time.monotonic,
+                 sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        self.interval = 60.0 / rpm if rpm > 0 else 0.0
+        self._slots = threading.BoundedSemaphore(concurrency) if concurrency > 0 else None
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self._clock = clock
+        self._sleep = sleep_fn
+
+    def __enter__(self) -> "RateGate":
+        if self._slots is not None:
+            self._slots.acquire()
+        if self.interval:
+            with self._lock:
+                now = self._clock()
+                start = max(now, self._next)
+                self._next = start + self.interval
+            if start > now:
+                self._sleep(start - now)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._slots is not None:
+            self._slots.release()
+
+
 class LiteLLMClient:
     """Calls LiteLLM Proxy (/v1/chat/completions) using logical model tiers."""
 
@@ -87,7 +120,9 @@ class LiteLLMClient:
         transport: TransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         max_tokens: int = 0,
+        rate_gate: RateGate | None = None,
     ) -> None:
+        self.rate_gate = rate_gate or RateGate()
         # 0 = provider default. NVIDIA NIM defaults are small enough to cut long tool arguments.
         self.max_tokens = max_tokens
         self.base_url = base_url.rstrip("/")
@@ -133,7 +168,8 @@ class LiteLLMClient:
         last_status = 0
         retry_after: float | None = None
         for attempt in range(self.max_retries + 1):
-            status, body = self._transport(url, headers, payload, self.timeout)
+            with self.rate_gate:
+                status, body = self._transport(url, headers, payload, self.timeout)
             if 200 <= status < 300:
                 return self._parse_response(body)
             last_status = status

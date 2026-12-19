@@ -86,6 +86,10 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            - name: LLM_RPM
+              value: {{ $dept.llmRpm | default 0 | quote }}
+            - name: LLM_MAX_CONCURRENCY
+              value: {{ $dept.llmConcurrency | default 0 | quote }}
             {{- with $root.Values.pipeline }}
             {{- if and .enabled (eq $deptName .department) }}
             - name: FACTORY_PIPELINE_ENABLED

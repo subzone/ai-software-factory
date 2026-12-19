@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .a2a_client import A2APeerClient
 from .engine import AgentExecutor, make_http_bridge_notifier
-from .llm import LiteLLMClient
+from .llm import LiteLLMClient, RateGate
 from .mcp_client import MCPToolRouter, default_mcp_endpoints_from_env
 from .models import TaskState
 from .registry import GATED_ACTIONS, RoleRegistry
@@ -74,6 +74,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
         backoff_seconds=_env_float("LLM_BACKOFF_SECONDS", 2.0),
         max_backoff_seconds=_env_float("LLM_MAX_BACKOFF_SECONDS", 60.0),
         max_tokens=_env_int("LLM_MAX_TOKENS", 8192),
+        rate_gate=RateGate(rpm=_env_int("LLM_RPM", 0), concurrency=_env_int("LLM_MAX_CONCURRENCY", 0)),
     )
     mcp_router = MCPToolRouter(endpoints=default_mcp_endpoints_from_env())
     a2a_client = A2APeerClient(default_base_url=base_url, async_handoff=True)
