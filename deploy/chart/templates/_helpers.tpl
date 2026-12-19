@@ -35,3 +35,50 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end -}}
 {{- $peers | toJson -}}
 {{- end -}}
+
+{{/*
+Persistent data volume for a single-writer SQLite workload.
+Args: dict "root" $ "name" <pvc-name> "persistence" <persistence values>
+*/}}
+{{- define "ai-factory.dataPvc" -}}
+{{- if .persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .name }}
+  namespace: {{ .root.Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    # Task/thread state lives here: never let a prune delete it.
+    argocd.argoproj.io/sync-options: Prune=false
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "ai-factory.labels" .root | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with (.persistence.storageClass | default .root.Values.storageClass) }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .persistence.size | default "1Gi" }}
+---
+{{- end }}
+{{- end -}}
+
+{{- define "ai-factory.dataVolumeSource" -}}
+{{- if .persistence.enabled }}
+persistentVolumeClaim:
+  claimName: {{ .name }}
+{{- else }}
+emptyDir: {}
+{{- end }}
+{{- end -}}
+
+{{/* SQLite on a ReadWriteOnce volume: never run two pods at once. */}}
+{{- define "ai-factory.dataStrategy" -}}
+{{- if .enabled }}
+strategy:
+  type: Recreate
+{{- end }}
+{{- end -}}

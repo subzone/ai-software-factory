@@ -94,6 +94,12 @@ agentRuntime:
       roles:
         - devops
         - sre
+  # SQLite task store (/var/lib/ai-factory/tasks.db). Without it every restart
+  # drops all tasks, including ones paused on a HITL gate.
+  persistence:
+    enabled: true
+    size: 1Gi
+    storageClass: ""   # empty = .Values.storageClass
   # Optional map to split individual roles out into standalone Deployments:
   # dedicatedDeployments:
   #   developer:
@@ -109,6 +115,11 @@ mattermostBridge:
     pullPolicy: IfNotPresent
   port: 8090
   teamName: my-it-crew
+  # Thread store (context -> Mattermost root post, active incidents).
+  persistence:
+    enabled: true
+    size: 256Mi
+    storageClass: ""
   resources:
     requests:
       cpu: 25m

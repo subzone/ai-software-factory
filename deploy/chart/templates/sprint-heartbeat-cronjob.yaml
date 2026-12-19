@@ -21,7 +21,9 @@ spec:
       template:
         metadata:
           annotations:
-            sidecar.istio.io/inject: "false"
+            # ai-factory runs STRICT mTLS: the trigger needs a sidecar to reach the agents.
+            # Start the app only once the proxy is up; the code stops it on exit.
+            proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
           labels:
             {{- include "ai-factory.labels" . | nindent 12 }}
             app.kubernetes.io/component: sprint-heartbeat
@@ -63,8 +65,15 @@ spec:
                       },
                   }).encode()
                   req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      print("pm-orchestrator", resp.status, resp.read().decode())
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          print("pm-orchestrator", resp.status, resp.read().decode())
+                  finally:
+                      # Stop the Istio sidecar so the Job can complete.
+                      try:
+                          urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:15020/quitquitquit", method="POST"), timeout=5)
+                      except Exception as exc:
+                          print("sidecar quit failed:", exc)
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
