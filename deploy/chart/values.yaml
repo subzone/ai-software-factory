@@ -61,6 +61,15 @@ agentRuntime:
     tag: "0.4.10"
     pullPolicy: IfNotPresent
   port: 8080
+  # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
+  # LiteLLM already retries (num_retries 2) and falls back between tiers, and a slow
+  # tier-coder generation can take minutes: wait long enough for LiteLLM to finish
+  # and retry only once here. Longer outages are rescheduled by the engine.
+  env:
+    LLM_TIMEOUT_SECONDS: "300"
+    LLM_MAX_RETRIES: "1"
+    FACTORY_WORKERS: "2"
+    FACTORY_TASK_MAX_ATTEMPTS: "5"
   resources:
     requests:
       cpu: 50m

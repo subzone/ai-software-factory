@@ -74,6 +74,10 @@ spec:
               value: {{ $root.Values.circuitBreaker.maxContextTasks | quote }}
             - name: FACTORY_DB_PATH
               value: /var/lib/ai-factory/tasks.db
+            {{- range $name, $value := $root.Values.agentRuntime.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
             - name: A2A_PEER_URLS
               value: {{ include "ai-factory.peerUrlsJson" $root | quote }}
             - name: MCP_GITHUB_URL
