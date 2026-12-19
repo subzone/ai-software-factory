@@ -21,6 +21,10 @@ spec:
       app.kubernetes.io/name: ai-factory-{{ $deptName }}
   template:
     metadata:
+      annotations:
+        # Start the app only after the Istio sidecar is ready (STRICT mTLS): otherwise tasks
+        # resumed at startup fail with "connection refused" and wait for a retry.
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
       labels:
         {{- include "ai-factory.labels" $root | nindent 8 }}
         app.kubernetes.io/name: ai-factory-{{ $deptName }}
@@ -234,6 +238,10 @@ spec:
       app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
   template:
     metadata:
+      annotations:
+        # Start the app only after the Istio sidecar is ready (STRICT mTLS): otherwise tasks
+        # resumed at startup fail with "connection refused" and wait for a retry.
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
       labels:
         {{- include "ai-factory.labels" $root | nindent 8 }}
         app.kubernetes.io/name: ai-factory-role-{{ $roleName }}
