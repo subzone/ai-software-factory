@@ -29,6 +29,8 @@ clusterEndpoints:
 atlassian:
   jiraProjectKey: "KAN"
   confluenceSpaceKey: "FACTORY"
+  # Used to turn bare Confluence page ids from agents into links.
+  confluenceUrl: "https://milenkom81.atlassian.net/wiki"
 
 secrets:
   existingSecretName: ai-factory-secrets
@@ -58,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.18"
+    tag: "0.4.19"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).

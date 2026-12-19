@@ -359,6 +359,19 @@ class ResilienceTests(unittest.TestCase):
         status = [e for e in events if e.get("event") == "status"]
         self.assertEqual(status[0]["summary"], "KAN-8")
 
+    def test_pipeline_tasks_get_no_delegate_tool(self) -> None:
+        offered: list[list[str]] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            offered.append([t["function"]["name"] for t in payload.get("tools") or []])
+            return 200, _llm_reply("done")
+
+        ex = self._executor(fake_llm)
+        ex.submit_task("product-manager", {"prompt": "write PRD", "fromRole": "pipeline"})
+        ex.submit_task("product-manager", {"prompt": "write PRD"})
+        self.assertNotIn("delegate_a2a", offered[0])
+        self.assertIn("delegate_a2a", offered[1])
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:

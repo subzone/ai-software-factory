@@ -43,6 +43,9 @@ class World:
             if "issuetype = Epic" in jql:
                 out = {"issues": [i for i in self.issues.values()
                                   if i.get("issue_type") == "Epic" and i["status"]["name"] != "Done"]}
+            elif jql.startswith("key in ("):
+                keys = [k.strip() for k in jql[len("key in ("):].split(")")[0].split(",")]
+                out = {"issues": [self.issues[k] for k in keys if k in self.issues]}
             elif jql.startswith("parent = "):
                 epic = jql.split()[2]
                 out = {"issues": [i for i in self.issues.values() if (i.get("parent") or {}).get("key") == epic]}
@@ -90,7 +93,8 @@ class World:
             tid = f"{role}-{len(self.sent) + 1}"
             self.tasks[tid] = {"role": role, "state": "working", "message": "", "contextId": params["contextId"],
                                "summary": params["prompt"][:200]}
-            self.sent.append({"role": role, "action": params["action"], "prompt": params["prompt"], "id": tid})
+            self.sent.append({"role": role, "action": params["action"], "prompt": params["prompt"], "id": tid,
+                              "from": params.get("fromRole")})
             return 200, {"result": {"id": tid, "status": {"state": "working"}}}
         if method == "tasks/get":
             t = self.tasks.get(params["id"])
@@ -332,13 +336,23 @@ class TicketPipelineTests(unittest.TestCase):
 
         self.w.issues["KAN-70"]["status"]["name"] = "Done"
         p.tick()
+        self.assertEqual(self.w.last("cto")["action"], "write_docs")
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "docs")  # type: ignore[union-attr]
+        self.w.finish("cto", "Published. **PAGE_URL:** https://x.atlassian.net/wiki/spaces/F/pages/789/Docs")
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").docs_url,  # type: ignore[union-attr]
+                         "https://x.atlassian.net/wiki/spaces/F/pages/789/Docs")
         self.assertEqual(self.w.last("product-manager")["action"], "accept_epic")
-        self.w.finish("product-manager", "Release note posted.\nVERDICT: APPROVE")
+        self.assertIn("Release Notes", self.w.last("product-manager")["prompt"])
+        self.w.finish("product-manager", "PAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/999\nVERDICT: APPROVE")
         p.tick()
         self.assertEqual(self.store.get_initiative("KAN-5").stage, "done")  # type: ignore[union-attr]
         self.assertEqual(self.w.issues["KAN-5"]["status"]["name"], "Done")
         shipped = [e for e in self.w.events if e.get("event") == "status" and "shipped" in e["status"]["message"]]
         self.assertEqual(shipped[0]["channel"], "product-and-adr")
+        self.assertIn("[Release notes](https://x.atlassian.net/wiki/spaces/F/pages/999)", shipped[0]["status"]["message"])
+        # Pipeline tasks are marked so agents get no delegate tool.
+        self.assertTrue(all(s.get("from") in (None, "pipeline") for s in self.w.sent))
 
     def test_existing_epic_adopted_at_building_and_rejected_prd_blocks(self) -> None:
         self.w.add_epic("KAN-6", labels=["prd-622593", "adr-001"])
@@ -358,6 +372,24 @@ class TicketPipelineTests(unittest.TestCase):
         board = p.render_board()
         self.assertIn("**Epics**", board)
         self.assertIn("⛔ blocked", board)
+
+    def test_ticket_closed_in_jira_is_dropped_and_agents_stopped(self) -> None:
+        self.w.add_issue("KAN-80")
+        p = self.pipeline()
+        p.tick()
+        dev = self.w.last("developer")["id"]
+        self.w.issues["KAN-80"]["status"]["name"] = "Done"  # closed by a human as duplicate
+        p.tick()
+        self.assertEqual(self.store.get("KAN-80").stage, "dropped")  # type: ignore[union-attr]
+        self.assertEqual(self.w.tasks[dev]["state"], "canceled")
+
+    def test_page_links_from_markdown_or_bare_page_id(self) -> None:
+        p = self.pipeline(confluence_url="https://acme.atlassian.net/wiki", confluence_space="FACTORY")
+        self.assertEqual(p._page_url("**PAGE_URL:** https://acme.atlassian.net/wiki/spaces/F/pages/1"),
+                         "https://acme.atlassian.net/wiki/spaces/F/pages/1")
+        self.assertEqual(p._page_url("created in Confluence (page ID `1507330`)"),
+                         "https://acme.atlassian.net/wiki/spaces/FACTORY/pages/1507330")
+        self.assertEqual(p._page_url("PAGE_URL: **"), "")
 
     def test_failing_checks_send_fixes(self) -> None:
         self.w.add_issue("KAN-50")

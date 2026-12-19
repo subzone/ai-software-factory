@@ -176,6 +176,9 @@ class AgentExecutor:
         context_id = str(params.get("contextId") or "") or None
         task_id = str(params.get("id") or "") or None
         artifacts = list(params.get("artifacts") or [])
+        if params.get("fromRole") == "pipeline":
+            # The pipeline owns handoffs: this task must not delegate to other agents.
+            artifacts.append({"type": "pipeline_task"})
 
         if context_id:
             existing = self.store.list_tasks(
@@ -423,7 +426,8 @@ class AgentExecutor:
     def _run_loop(self, role: RoleConfig, record: TaskRecord) -> TaskRecord:
         mcp_tools, tool_owners = self.mcp_router.list_tools_for_role(role)
         tools = list(mcp_tools)
-        if role.a2a_peers:
+        pipeline_task = any(isinstance(a, dict) and a.get("type") == "pipeline_task" for a in record.artifacts)
+        if role.a2a_peers and not pipeline_task:
             tools.append(self._delegate_tool_schema(role))
 
         user_payload: dict[str, Any] = {
