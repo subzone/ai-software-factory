@@ -9,7 +9,7 @@ import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .a2a_client import A2APeerClient
 from .engine import AgentExecutor, make_http_bridge_notifier
@@ -33,6 +33,20 @@ def load_registry_from_env() -> RoleRegistry:
     return RoleRegistry.from_yaml(default_roles_path(), active_roles=active_roles)
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
 def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecutor:
     db_path = os.environ.get("FACTORY_DB_PATH", "/tmp/ai-factory-tasks.db").strip() or ":memory:"
     litellm_url = os.environ.get("LITELLM_BASE_URL", "http://litellm.ollama.svc.cluster.local:4000")
@@ -41,7 +55,14 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
     max_context_tasks = int(os.environ.get("FACTORY_MAX_CONTEXT_TASKS", "20"))
 
     store = TaskStore(db_path=db_path)
-    llm_client = LiteLLMClient(base_url=litellm_url, api_key=litellm_key)
+    llm_client = LiteLLMClient(
+        base_url=litellm_url,
+        api_key=litellm_key,
+        timeout=_env_int("LLM_TIMEOUT_SECONDS", 120),
+        max_retries=_env_int("LLM_MAX_RETRIES", 4),
+        backoff_seconds=_env_float("LLM_BACKOFF_SECONDS", 2.0),
+        max_backoff_seconds=_env_float("LLM_MAX_BACKOFF_SECONDS", 60.0),
+    )
     mcp_router = MCPToolRouter(endpoints=default_mcp_endpoints_from_env())
     a2a_client = A2APeerClient(default_base_url=base_url, async_handoff=True)
     notifier = make_http_bridge_notifier(bridge_url) if bridge_url else None
@@ -53,6 +74,11 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
         a2a_client=a2a_client,
         bridge_notifier=notifier,
         max_context_tasks=max_context_tasks,
+        workers=_env_int("FACTORY_WORKERS", 2),
+        max_task_attempts=_env_int("FACTORY_TASK_MAX_ATTEMPTS", 5),
+        retry_base_seconds=_env_float("FACTORY_RETRY_BASE_SECONDS", 30.0),
+        retry_max_seconds=_env_float("FACTORY_RETRY_MAX_SECONDS", 900.0),
+        max_tool_result_chars=_env_int("FACTORY_MAX_TOOL_RESULT_CHARS", 8000),
     )
 
 
@@ -97,6 +123,41 @@ class FactoryRouter:
             }
 
         parts = [p for p in clean_path.split("/") if p]
+        if parts == ["tasks"]:
+            if method != "GET":
+                return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
+            if self.executor is None:
+                return HTTPStatus.NOT_FOUND, {"error": "Task store not enabled"}
+            query = parse_qs(urlparse(path).query)
+            state = (query.get("state") or [""])[0] or None
+            role = (query.get("role") or [""])[0] or None
+            context_id = (query.get("contextId") or [""])[0] or None
+            try:
+                limit = max(1, min(200, int((query.get("limit") or ["50"])[0])))
+            except ValueError:
+                limit = 50
+            records = self.executor.store.list_tasks(
+                role=role, context_id=context_id, state=state, limit=limit
+            )
+            return HTTPStatus.OK, {
+                "tasks": [
+                    {
+                        "id": r.task_id,
+                        "contextId": r.context_id,
+                        "role": r.role,
+                        "action": r.action,
+                        "state": r.state.value,
+                        "message": r.message[:300],
+                        "turns_used": r.turns_used,
+                        "attempts": r.attempts,
+                        "next_attempt_at": r.next_attempt_at,
+                        "hitl_gate": r.hitl_gate,
+                        "updated_at": r.updated_at,
+                    }
+                    for r in records
+                ]
+            }
+
         if len(parts) == 2 and parts[0] == "tasks":
             if method != "GET":
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
@@ -312,6 +373,7 @@ def main() -> None:
     base_url = os.environ.get("FACTORY_BASE_URL", f"http://127.0.0.1:{port}")
     registry = load_registry_from_env()
     executor = build_executor_from_env(registry, base_url)
+    executor.start_background(poll_seconds=_env_float("FACTORY_RETRY_POLL_SECONDS", 5.0))
     router = FactoryRouter(registry=registry, base_url=base_url, executor=executor)
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
     print(f"AI Factory A2A runtime listening on :{port} with roles={registry.role_ids}")

@@ -34,6 +34,8 @@ class TaskRecord:
     hitl_feedback: str | None = None
     approved_gates: list[str] = field(default_factory=list)
     turns_used: int = 0
+    attempts: int = 0
+    next_attempt_at: str | None = None
     created_at: str = field(default_factory=_utc_now)
     updated_at: str = field(default_factory=_utc_now)
 
@@ -62,6 +64,8 @@ class TaskRecord:
                 "action": self.action,
                 "model_tier": model_tier,
                 "turns_used": self.turns_used,
+                "attempts": self.attempts,
+                "next_attempt_at": self.next_attempt_at,
                 "hitl": hitl,
             },
         }
@@ -102,10 +106,21 @@ class TaskStore:
                     hitl_feedback TEXT,
                     approved_gates_json TEXT NOT NULL,
                     turns_used INTEGER NOT NULL DEFAULT 0,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
+            )
+            # Migrate databases created before retries existed (PVC-backed stores).
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "attempts" not in cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "next_attempt_at" not in cols:
+                self._conn.execute("ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_state_next ON tasks (state, next_attempt_at)"
             )
 
     def create_task(
@@ -183,6 +198,9 @@ class TaskStore:
         clear_hitl_gate: bool = False,
         turns_used: int | None = None,
         approved_gates: list[str] | None = None,
+        attempts: int | None = None,
+        next_attempt_at: str | None = None,
+        clear_next_attempt: bool = False,
     ) -> TaskRecord:
         existing = self.get_task(task_id)
         if existing is None:
@@ -193,6 +211,12 @@ class TaskStore:
         new_gate = None if clear_hitl_gate else (hitl_gate if hitl_gate is not None else existing.hitl_gate)
         new_turns = turns_used if turns_used is not None else existing.turns_used
         new_approved = approved_gates if approved_gates is not None else existing.approved_gates
+        new_attempts = attempts if attempts is not None else existing.attempts
+        new_next = (
+            None
+            if clear_next_attempt
+            else (next_attempt_at if next_attempt_at is not None else existing.next_attempt_at)
+        )
         now = _utc_now()
 
         with self._lock, self._conn:
@@ -200,7 +224,8 @@ class TaskStore:
                 """
                 UPDATE tasks
                 SET state = ?, message = ?, artifacts_json = ?, hitl_gate = ?,
-                    turns_used = ?, approved_gates_json = ?, updated_at = ?
+                    turns_used = ?, approved_gates_json = ?, attempts = ?,
+                    next_attempt_at = ?, updated_at = ?
                 WHERE task_id = ?
                 """,
                 (
@@ -210,6 +235,8 @@ class TaskStore:
                     new_gate,
                     new_turns,
                     json.dumps(new_approved),
+                    new_attempts,
+                    new_next,
                     now,
                     task_id,
                 ),
@@ -258,6 +285,8 @@ class TaskStore:
         *,
         role: str | None = None,
         context_id: str | None = None,
+        state: TaskState | str | None = None,
+        roles: list[str] | None = None,
         limit: int = 50,
     ) -> list[TaskRecord]:
         clauses: list[str] = []
@@ -265,6 +294,12 @@ class TaskStore:
         if role:
             clauses.append("role = ?")
             args.append(role)
+        if roles:
+            clauses.append(f"role IN ({', '.join('?' for _ in roles)})")
+            args.extend(roles)
+        if state:
+            clauses.append("state = ?")
+            args.append(str(state))
         if context_id:
             clauses.append("context_id = ?")
             args.append(context_id)
@@ -274,6 +309,23 @@ class TaskStore:
             rows = self._conn.execute(
                 f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?",
                 tuple(args),
+            ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def list_due_retries(self, roles: list[str], now: str | None = None) -> list[TaskRecord]:
+        """Working tasks whose scheduled retry time has passed."""
+        if not roles:
+            return []
+        placeholders = ", ".join("?" for _ in roles)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM tasks
+                WHERE state = ? AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?
+                  AND role IN ({placeholders})
+                ORDER BY next_attempt_at ASC
+                """,
+                (TaskState.WORKING.value, now or _utc_now(), *roles),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
@@ -294,6 +346,8 @@ class TaskStore:
             hitl_feedback=row["hitl_feedback"],
             approved_gates=json.loads(row["approved_gates_json"]),
             turns_used=row["turns_used"],
+            attempts=row["attempts"],
+            next_attempt_at=row["next_attempt_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

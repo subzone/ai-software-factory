@@ -14,6 +14,17 @@ class LLMError(RuntimeError):
     """Raised when LiteLLM fails after retries."""
 
 
+class LLMTransientError(LLMError):
+    """Rate limit, timeout or 5xx that outlasted the in-call retries: worth retrying later."""
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+
+
 @dataclass(frozen=True)
 class ToolCall:
     id: str
@@ -50,6 +61,11 @@ def _urllib_post_json(
             parsed = json.loads(body) if body else {}
         except json.JSONDecodeError:
             parsed = {"error": body}
+        if not isinstance(parsed, dict):
+            parsed = {"error": parsed}
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        if retry_after:
+            parsed["_retry_after"] = retry_after
         return exc.code, parsed
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return 504, {"error": str(exc)}
@@ -65,6 +81,7 @@ class LiteLLMClient:
         timeout: int = 120,
         max_retries: int = 2,
         backoff_seconds: float = 0.5,
+        max_backoff_seconds: float = 60.0,
         transport: TransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -73,6 +90,7 @@ class LiteLLMClient:
         self.timeout = timeout
         self.max_retries = max_retries
         self.backoff_seconds = backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
         self._transport = transport or _urllib_post_json
         self._sleep = sleep_fn
 
@@ -105,16 +123,42 @@ class LiteLLMClient:
             }
 
         last_err = ""
+        last_status = 0
+        retry_after: float | None = None
         for attempt in range(self.max_retries + 1):
             status, body = self._transport(url, headers, payload, self.timeout)
             if 200 <= status < 300:
                 return self._parse_response(body)
-            last_err = f"HTTP {status}: {body}"
-            if status in {429, 500, 502, 503, 504} and attempt < self.max_retries:
-                self._sleep(self.backoff_seconds * (2**attempt))
+            last_status = status
+            retry_after = self._retry_after(body)
+            last_err = f"HTTP {status}: {self._error_text(body)}"
+            if status in RETRYABLE_STATUSES and attempt < self.max_retries:
+                delay = retry_after if retry_after is not None else self.backoff_seconds * (2**attempt)
+                self._sleep(min(self.max_backoff_seconds, delay))
                 continue
             break
-        raise LLMError(f"LiteLLM request failed for tier '{model_tier}': {last_err}")
+        message = f"LiteLLM request failed for tier '{model_tier}': {last_err}"
+        if last_status in RETRYABLE_STATUSES:
+            raise LLMTransientError(message, retry_after=retry_after)
+        raise LLMError(message)
+
+    @staticmethod
+    def _retry_after(body: Any) -> float | None:
+        if not isinstance(body, dict):
+            return None
+        raw = body.get("_retry_after")
+        try:
+            value = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+        return value if value is not None and value >= 0 else None
+
+    @staticmethod
+    def _error_text(body: Any, limit: int = 600) -> str:
+        if isinstance(body, dict):
+            body = {k: v for k, v in body.items() if k != "_retry_after"}
+        text = body if isinstance(body, str) else json.dumps(body, default=str)
+        return text if len(text) <= limit else text[:limit] + "..."
 
     @staticmethod
     def _parse_response(body: dict[str, Any]) -> LLMResponse:

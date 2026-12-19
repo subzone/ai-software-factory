@@ -1,0 +1,315 @@
+"""Resilience tests: transport errors, tool-output caps, retries, restart recovery, migration."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sqlite3
+import tempfile
+import time
+import unittest
+from typing import Any
+
+from ai_factory.a2a_client import A2APeerClient
+from ai_factory.app import FactoryRouter
+from ai_factory.engine import RESUME_NOTE, AgentExecutor
+from ai_factory.llm import LiteLLMClient, LLMTransientError
+from ai_factory.mcp_client import MCPError, MCPToolRouter, StreamableHttpMCPTransport
+from ai_factory.models import TaskState
+from ai_factory.registry import RoleRegistry
+from ai_factory.store import TaskStore
+
+ROLES_YAML = pathlib.Path(__file__).resolve().parents[1] / "roles.yaml"
+
+
+def _llm_reply(content: str = "", tool_calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": content, "tool_calls": tool_calls or []}}]}
+
+
+def _tool_call(name: str, args: dict[str, Any], call_id: str = "c1") -> dict[str, Any]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def _wait_for_state(store: TaskStore, task_id: str, state: TaskState, timeout: float = 3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rec = store.get_task(task_id)
+        if rec is not None and rec.state == state:
+            return rec
+        time.sleep(0.02)
+    return store.get_task(task_id)
+
+
+class ResilienceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = RoleRegistry.from_yaml(ROLES_YAML)
+        self.store = TaskStore(":memory:")
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _executor(self, fake_llm, mcp_router: MCPToolRouter | None = None, **kwargs: Any) -> AgentExecutor:
+        return AgentExecutor(
+            registry=self.registry,
+            store=self.store,
+            llm_client=LiteLLMClient("http://litellm:4000", transport=fake_llm, sleep_fn=lambda s: None),
+            mcp_router=mcp_router or MCPToolRouter(endpoints={}),
+            a2a_client=A2APeerClient("http://agents:8080", transport=lambda u, p, t: (200, {"result": {}})),
+            **kwargs,
+        )
+
+    # -------------------------------------------------------------- MCP transport
+
+    def test_unreachable_mcp_server_is_a_tool_error_not_a_crash(self) -> None:
+        # Nothing listens on port 1: real urllib transport must not raise.
+        transport = StreamableHttpMCPTransport()
+        status, body = transport("http://127.0.0.1:1/mcp", {"jsonrpc": "2.0", "method": "tools/list"}, 2)
+        self.assertGreaterEqual(status, 500)
+        self.assertIn("error", body)
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://127.0.0.1:1/mcp"}, transport=transport, timeout=2)
+        pm = self.registry.get("pm-orchestrator")
+        assert pm is not None
+        self.assertEqual(router.list_tools_for_role(pm), ([], {}))
+        with self.assertRaises(MCPError):
+            router.call_tool(pm, "jira_search", {}, tool_owners={"jira_search": "atlassian"})
+
+        def exploding(url: str, payload: dict[str, Any], timeout: int):
+            raise ConnectionResetError("peer reset")
+
+        router2 = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=exploding)
+        with self.assertRaises(MCPError):
+            router2.call_tool(pm, "jira_search", {}, tool_owners={"jira_search": "atlassian"})
+
+    def test_tool_failure_reaches_model_and_task_still_completes(self) -> None:
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "jira_search", "description": "search"}]}}
+            raise TimeoutError("read timed out")
+
+        seen_tool_messages: list[str] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            tool_msgs = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
+            if not tool_msgs:
+                return 200, _llm_reply(tool_calls=[_tool_call("jira_search", {"jql": "project=KAN"})])
+            seen_tool_messages.extend(tool_msgs)
+            return 200, _llm_reply("Jira is unreachable; will retry next heartbeat.")
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        rec = self._executor(fake_llm, router).submit_task("pm-orchestrator", {"prompt": "check"})
+        self.assertEqual(rec.state, TaskState.COMPLETED)
+        self.assertIn("read timed out", seen_tool_messages[0])
+        self.assertTrue(any(a.get("type") == "tool_error" for a in rec.artifacts))
+
+    # -------------------------------------------------------------- output caps
+
+    def test_large_tool_output_is_truncated_and_artifacts_keep_previews(self) -> None:
+        huge = "x" * 50_000
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "jira_search", "description": "search"}]}}
+            return 200, {"result": {"content": [{"type": "text", "text": huge}]}}
+
+        tool_contents: list[str] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            tool_msgs = [m["content"] for m in payload["messages"] if m["role"] == "tool"]
+            if not tool_msgs:
+                return 200, _llm_reply(tool_calls=[_tool_call("jira_search", {})])
+            tool_contents.extend(tool_msgs)
+            return 200, _llm_reply("done")
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(fake_llm, router, max_tool_result_chars=2000, artifact_preview_chars=100)
+        rec = ex.submit_task("pm-orchestrator", {"prompt": "check"})
+        self.assertEqual(rec.state, TaskState.COMPLETED)
+        self.assertLess(len(tool_contents[0]), 2200)
+        self.assertIn("truncated", tool_contents[0])
+        tool_artifact = next(a for a in rec.artifacts if a.get("type") == "tool_result")
+        self.assertNotIn("result", tool_artifact)
+        self.assertLess(len(tool_artifact["preview"]), 250)
+
+    def test_handoff_forwards_references_not_raw_tool_output(self) -> None:
+        sent: list[dict[str, Any]] = []
+        ex = self._executor(lambda *a: (200, _llm_reply("x")))
+        ex.a2a_client = A2APeerClient(
+            "http://agents:8080",
+            transport=lambda u, p, t: (sent.append(p) or 200, {"result": {"id": "child", "status": {"state": "working"}}}),
+        )
+        pm = self.registry.get("pm-orchestrator")
+        assert pm is not None
+        record = self.store.create_task(role="pm-orchestrator", action="plan", prompt="p", state=TaskState.WORKING)
+        artifacts = [
+            {"type": "alertmanager_alert", "alertname": "X"},
+            {"type": "tool_result", "tool": "jira_search", "preview": "..."},
+            {"type": "summary", "text": "planned"},
+        ]
+        out = ex._execute_tool(
+            role=pm,
+            record=record,
+            tool_name="delegate_a2a",
+            arguments={"target_role": "developer", "action": "implement_task", "summary": "KAN-10"},
+            tool_owners={},
+            artifacts=artifacts,
+        )
+        self.assertTrue(out["ok"])
+        forwarded = sent[0]["params"]["artifacts"]
+        self.assertEqual([a["type"] for a in forwarded], ["alertmanager_alert", "summary"])
+
+    # -------------------------------------------------------------- LLM retries
+
+    def test_llm_honours_retry_after_capped_and_flags_transient(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def flaky(url, headers, payload, timeout):
+            nonlocal calls
+            calls += 1
+            return 429, {"error": "rate limited", "_retry_after": "120"}
+
+        client = LiteLLMClient(
+            "http://litellm:4000", transport=flaky, max_retries=2, max_backoff_seconds=30, sleep_fn=sleeps.append
+        )
+        with self.assertRaises(LLMTransientError) as ctx:
+            client.chat_completion(model_tier="tier-fast-ops", messages=[])
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleeps, [30, 30])
+        self.assertEqual(ctx.exception.retry_after, 120.0)
+        self.assertNotIn("_retry_after", str(ctx.exception))
+
+    def test_transient_llm_failure_is_retried_later_then_completes(self) -> None:
+        calls = 0
+
+        def fake_llm(url, headers, payload, timeout):
+            nonlocal calls
+            calls += 1
+            if calls <= 3:  # whole first chat_completion (1 + 2 in-call retries) fails
+                return 503, {"error": "upstream overloaded"}
+            user = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(user.get("note"), RESUME_NOTE)
+            return 200, _llm_reply("finished after retry")
+
+        ex = self._executor(fake_llm, retry_base_seconds=0, workers=1)
+        rec = ex.submit_task("pm-orchestrator", {"prompt": "plan", "contextId": "ctx-retry"})
+        self.assertEqual(rec.state, TaskState.WORKING)
+        self.assertEqual(rec.attempts, 1)
+        self.assertIsNotNone(rec.next_attempt_at)
+        self.assertEqual(rec.turns_used, 0)
+
+        self.assertEqual(ex.run_due_retries(), [rec.task_id])
+        done = _wait_for_state(self.store, rec.task_id, TaskState.COMPLETED)
+        assert done is not None
+        self.assertEqual(done.state, TaskState.COMPLETED)
+        self.assertIsNone(done.next_attempt_at)
+
+    def test_gives_up_after_max_attempts(self) -> None:
+        ex = self._executor(lambda *a: (429, {"error": "quota"}), max_task_attempts=2, retry_base_seconds=0)
+        rec = ex.submit_task("pm-orchestrator", {"prompt": "plan"})
+        self.assertEqual((rec.state, rec.attempts), (TaskState.WORKING, 1))
+        ex.run_due_retries()
+        failed = _wait_for_state(self.store, rec.task_id, TaskState.FAILED)
+        assert failed is not None
+        self.assertEqual(failed.state, TaskState.FAILED)
+        self.assertIn("Giving up after 2 attempts", failed.message)
+
+    def test_hard_llm_error_fails_without_retry(self) -> None:
+        ex = self._executor(lambda *a: (400, {"error": "context too long"}))
+        rec = ex.submit_task("pm-orchestrator", {"prompt": "plan"})
+        self.assertEqual(rec.state, TaskState.FAILED)
+        self.assertIsNone(rec.next_attempt_at)
+
+    # -------------------------------------------------------------- restart recovery
+
+    def test_interrupted_working_task_resumes_on_startup(self) -> None:
+        interrupted = self.store.create_task(
+            role="developer",
+            action="implement_task",
+            prompt="KAN-10",
+            state=TaskState.WORKING,
+            artifacts=[{"type": "tool_result", "tool": "create_branch", "preview": "feat/kan-10"}],
+        )
+        foreign = self.store.create_task(role="not-a-role", action="x", prompt="y", state=TaskState.WORKING)
+        notes: list[str] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            notes.append(json.loads(payload["messages"][1]["content"]).get("note", ""))
+            return 200, _llm_reply("PR opened")
+
+        ex = self._executor(fake_llm)
+        self.assertEqual(ex.recover_interrupted_tasks(), [interrupted.task_id])
+        done = _wait_for_state(self.store, interrupted.task_id, TaskState.COMPLETED)
+        assert done is not None
+        self.assertEqual(done.state, TaskState.COMPLETED)
+        self.assertEqual(done.attempts, 1)
+        self.assertEqual(notes, [RESUME_NOTE])
+        self.assertEqual(self.store.get_task(foreign.task_id).state, TaskState.WORKING)  # type: ignore[union-attr]
+
+    def test_progress_is_saved_after_each_step(self) -> None:
+        snapshots: list[tuple[int, int]] = []
+        task_holder: dict[str, str] = {}
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "jira_search", "description": "search"}]}}
+            return 200, {"result": {"ok": True}}
+
+        def fake_llm(url, headers, payload, timeout):
+            tool_msgs = [m for m in payload["messages"] if m["role"] == "tool"]
+            if tool_msgs:
+                rec = self.store.list_tasks(limit=1)[0]
+                snapshots.append((rec.turns_used, len(rec.artifacts)))
+            if len(tool_msgs) < 2:
+                return 200, _llm_reply(tool_calls=[_tool_call("jira_search", {}, f"c{len(tool_msgs)}")])
+            return 200, _llm_reply("done")
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        rec = self._executor(fake_llm, router).submit_task("pm-orchestrator", {"prompt": "p"})
+        task_holder["id"] = rec.task_id
+        self.assertEqual(rec.state, TaskState.COMPLETED)
+        self.assertEqual(snapshots, [(1, 1), (2, 2)])
+
+    # -------------------------------------------------------------- store + API
+
+    def test_store_migrates_pre_retry_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = f"{tmp}/tasks.db"
+            conn = sqlite3.connect(path)
+            conn.execute(
+                """CREATE TABLE tasks (
+                    task_id TEXT PRIMARY KEY, context_id TEXT NOT NULL, role TEXT NOT NULL,
+                    action TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL,
+                    message TEXT NOT NULL, artifacts_json TEXT NOT NULL, hitl_gate TEXT,
+                    hitl_decision TEXT, hitl_reviewer TEXT, hitl_feedback TEXT,
+                    approved_gates_json TEXT NOT NULL, turns_used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+            )
+            conn.execute(
+                "INSERT INTO tasks VALUES ('old','ctx','cto','a','p','working','m','[]',NULL,NULL,NULL,NULL,'[]',3,'t','t')"
+            )
+            conn.commit()
+            conn.close()
+
+            store = TaskStore(path)
+            old = store.get_task("old")
+            assert old is not None
+            self.assertEqual((old.attempts, old.next_attempt_at, old.turns_used), (0, None, 3))
+            updated = store.update_task("old", attempts=2, next_attempt_at="2030-01-01T00:00:00+00:00")
+            self.assertEqual(updated.attempts, 2)
+            store.close()
+
+    def test_tasks_list_endpoint_filters_by_state(self) -> None:
+        ex = self._executor(lambda *a: (200, _llm_reply("ok")))
+        ex.submit_task("pm-orchestrator", {"prompt": "a"})
+        self.store.create_task(role="cto", action="publish_adr", prompt="b", state=TaskState.INPUT_REQUIRED)
+        router = FactoryRouter(registry=self.registry, base_url="http://agents:8080", executor=ex)
+        status, body = router.handle("GET", "/tasks?state=input-required")
+        self.assertEqual(status, 200)
+        self.assertEqual([t["role"] for t in body["tasks"]], ["cto"])
+        status, body = router.handle("GET", "/tasks?limit=10")
+        self.assertEqual(len(body["tasks"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

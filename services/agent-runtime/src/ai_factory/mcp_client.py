@@ -65,6 +65,11 @@ def _default_raw_http_post(
     except urllib.error.HTTPError as exc:
         resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
         return exc.code, resp_headers, exc.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # Unreachable/slow MCP server: report it as an error the agent can see, not a crash.
+        return 504, {}, json.dumps(
+            {"error": {"code": 504, "message": f"MCP endpoint unreachable: {exc}"}}
+        )
 
 
 class StreamableHttpMCPTransport:
@@ -228,16 +233,19 @@ class MCPToolRouter:
         if not url:
             raise MCPError(f"MCP server '{server_name}' endpoint is not configured")
 
-        status, resp = self._transport(
-            url,
-            {
-                "jsonrpc": "2.0",
-                "id": f"call-{tool_name}",
-                "method": "tools/call",
-                "params": {"name": tool_name, "arguments": arguments},
-            },
-            self._timeout,
-        )
+        try:
+            status, resp = self._transport(
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"call-{tool_name}",
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                },
+                self._timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - any transport failure is a tool error
+            raise MCPError(f"MCP tool '{tool_name}' on '{server_name}' failed: {exc}") from exc
         if status >= 400 or "error" in resp:
             raise MCPError(f"MCP tool '{tool_name}' on '{server_name}' failed: {resp}")
         return dict(resp.get("result") or {})
@@ -245,11 +253,14 @@ class MCPToolRouter:
     def _fetch_tools(self, server_name: str, url: str) -> list[dict[str, Any]]:
         if server_name in self._tool_cache:
             return self._tool_cache[server_name]
-        status, resp = self._transport(
-            url,
-            {"jsonrpc": "2.0", "id": f"list-{server_name}", "method": "tools/list", "params": {}},
-            self._timeout,
-        )
+        try:
+            status, resp = self._transport(
+                url,
+                {"jsonrpc": "2.0", "id": f"list-{server_name}", "method": "tools/list", "params": {}},
+                self._timeout,
+            )
+        except Exception:  # noqa: BLE001 - server down: offer no tools, retry next run
+            return []
         if status >= 400 or "error" in resp:
             return []
         tools = list((resp.get("result") or {}).get("tools") or [])

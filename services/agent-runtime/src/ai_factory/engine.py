@@ -1,16 +1,19 @@
-"""Bounded A2A execution loop with HITL gating and Mattermost notifications."""
+"""Bounded A2A execution loop with HITL gating, retries and Mattermost notifications."""
 
 from __future__ import annotations
 
 import json
+import queue
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .a2a_client import A2ADelegationError, A2APeerClient
-from .llm import LiteLLMClient, LLMError
+from .llm import LiteLLMClient, LLMError, LLMTransientError
 from .mcp_client import MCPError, MCPPermissionError, MCPToolRouter
 from .models import HITLGateType, RoleConfig, TaskState
 from .prompts import build_system_prompt
@@ -18,6 +21,20 @@ from .registry import GATED_ACTIONS, RoleRegistry
 from .store import TaskRecord, TaskStore
 
 BridgeNotifyFn = Callable[[dict[str, Any]], None]
+
+# Artifacts that are raw tool output: kept as short previews, never forwarded on handoff.
+_TOOL_ARTIFACT_TYPES = frozenset({"tool_result", "tool_error"})
+
+RESUME_NOTE = (
+    "This task was interrupted (runtime restart) or is being retried after a temporary "
+    "LLM failure. 'artifacts' lists the steps already completed. Check the current state "
+    "in Jira/GitHub/Confluence before acting and do not repeat side effects that already "
+    "happened (issues, branches, PRs, pages, handoffs)."
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def make_http_bridge_notifier(bridge_url: str, timeout: int = 5) -> BridgeNotifyFn:
@@ -34,15 +51,47 @@ def make_http_bridge_notifier(bridge_url: str, timeout: int = 5) -> BridgeNotify
         try:
             with urllib.request.urlopen(req, timeout=timeout):
                 return
-        except urllib.error.URLError:
+        except (urllib.error.URLError, TimeoutError, OSError):
             # Bridge notification is best-effort so core A2A tasks never crash if chat is offline.
             return
 
     return _notify
 
 
+class _WorkerPool:
+    """Bounded pool that runs queued task ids; a task id is never queued twice at once."""
+
+    def __init__(self, run_fn: Callable[[str], None], workers: int) -> None:
+        self._run_fn = run_fn
+        self._queue: queue.Queue[str] = queue.Queue()
+        self._pending: set[str] = set()
+        self._lock = threading.Lock()
+        for idx in range(max(1, workers)):
+            threading.Thread(target=self._work, name=f"agent-worker-{idx}", daemon=True).start()
+
+    def submit(self, task_id: str) -> bool:
+        with self._lock:
+            if task_id in self._pending:
+                return False
+            self._pending.add(task_id)
+        self._queue.put(task_id)
+        return True
+
+    def _work(self) -> None:
+        while True:
+            task_id = self._queue.get()
+            try:
+                self._run_fn(task_id)
+            except Exception as exc:  # noqa: BLE001 - a worker must never die
+                print(f"Worker crashed on task {task_id}: {exc}", file=sys.stderr)
+            finally:
+                with self._lock:
+                    self._pending.discard(task_id)
+                self._queue.task_done()
+
+
 class AgentExecutor:
-    """Runs bounded tool-calling turns and pauses cleanly at HITL gates."""
+    """Runs bounded tool-calling turns, pauses at HITL gates, and retries transient failures."""
 
     def __init__(
         self,
@@ -54,6 +103,13 @@ class AgentExecutor:
         a2a_client: A2APeerClient,
         bridge_notifier: BridgeNotifyFn | None = None,
         max_context_tasks: int = 20,
+        workers: int = 2,
+        max_task_attempts: int = 5,
+        retry_base_seconds: float = 30.0,
+        retry_max_seconds: float = 900.0,
+        max_tool_result_chars: int = 8000,
+        artifact_preview_chars: int = 400,
+        handoff_artifact_limit: int = 10,
     ) -> None:
         self.registry = registry
         self.store = store
@@ -62,6 +118,18 @@ class AgentExecutor:
         self.a2a_client = a2a_client
         self.bridge_notifier = bridge_notifier
         self.max_context_tasks = max(1, int(max_context_tasks))
+        self.workers = max(1, int(workers))
+        self.max_task_attempts = max(1, int(max_task_attempts))
+        self.retry_base_seconds = max(0.0, float(retry_base_seconds))
+        self.retry_max_seconds = max(self.retry_base_seconds, float(retry_max_seconds))
+        self.max_tool_result_chars = max(500, int(max_tool_result_chars))
+        self.artifact_preview_chars = max(50, int(artifact_preview_chars))
+        self.handoff_artifact_limit = max(1, int(handoff_artifact_limit))
+        self._pool: _WorkerPool | None = None
+        self._pool_lock = threading.Lock()
+        self._scheduler_started = False
+
+    # ------------------------------------------------------------------ public API
 
     def submit_task(self, role_id: str, params: dict[str, Any]) -> TaskRecord:
         role = self._require_role(role_id)
@@ -124,31 +192,9 @@ class AgentExecutor:
         )
         self._notify(role, record)
         if bool(params.get("async")):
-            threading.Thread(
-                target=self._run_loop_safe,
-                args=(role, record),
-                daemon=True,
-            ).start()
+            self._enqueue(record.task_id)
             return record
         return self._run_loop(role, record)
-
-    def _run_loop_safe(self, role: RoleConfig, record: TaskRecord) -> None:
-        """Execute _run_loop in a background thread and persist unexpected errors."""
-        try:
-            self._run_loop(role, record)
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"Background agent task {record.task_id} ({role.role}) failed: {exc}",
-                file=sys.stderr,
-            )
-            failed = self.store.update_task(
-                record.task_id,
-                state=TaskState.FAILED,
-                message=f"Background execution failed: {exc}",
-                artifacts=record.artifacts,
-                turns_used=record.turns_used,
-            )
-            self._notify(role, failed)
 
     def resume_task(
         self,
@@ -180,6 +226,7 @@ class AgentExecutor:
                 state=TaskState.CANCELED,
                 message=f"Rejected by {reviewer}: {feedback or 'no reason provided'}",
                 clear_hitl_gate=True,
+                clear_next_attempt=True,
             )
             self._notify(role, record)
             return record
@@ -217,9 +264,114 @@ class AgentExecutor:
             state=TaskState.CANCELED,
             message=reason,
             clear_hitl_gate=True,
+            clear_next_attempt=True,
         )
         self._notify(role, updated)
         return updated
+
+    # ------------------------------------------------------- background execution
+
+    def start_background(self, *, poll_seconds: float = 5.0, recover: bool = True) -> None:
+        """Resume tasks interrupted by a restart and start the retry scheduler."""
+        if self._scheduler_started:
+            return
+        self._scheduler_started = True
+        if recover:
+            self.recover_interrupted_tasks()
+        threading.Thread(
+            target=self._scheduler_loop,
+            args=(max(0.05, float(poll_seconds)),),
+            name="agent-retry-scheduler",
+            daemon=True,
+        ).start()
+
+    def recover_interrupted_tasks(self) -> list[str]:
+        """Re-queue WORKING tasks of this runtime's roles that were not scheduled for a retry.
+
+        At startup nothing is running yet, so any such task was cut off mid-run.
+        """
+        resumed: list[str] = []
+        for record in self.store.list_tasks(
+            state=TaskState.WORKING, roles=self.registry.role_ids, limit=500
+        ):
+            if record.next_attempt_at:
+                continue  # the scheduler picks it up when due
+            role = self.registry.get(record.role)
+            if role is None:
+                continue
+            attempts = record.attempts + 1
+            if attempts >= self.max_task_attempts:
+                failed = self.store.update_task(
+                    record.task_id,
+                    state=TaskState.FAILED,
+                    message=f"Interrupted {attempts} times; giving up. Last status: {record.message}",
+                    attempts=attempts,
+                )
+                self._notify(role, failed)
+                continue
+            updated = self.store.update_task(
+                record.task_id,
+                message=f"Resuming after runtime restart (attempt {attempts + 1}).",
+                attempts=attempts,
+            )
+            self._notify(role, updated)
+            self._enqueue(record.task_id)
+            resumed.append(record.task_id)
+        return resumed
+
+    def run_due_retries(self) -> list[str]:
+        """Queue every task whose retry time has passed. Returns the queued task ids."""
+        queued: list[str] = []
+        now = _utc_now().isoformat()
+        for record in self.store.list_due_retries(self.registry.role_ids, now=now):
+            self.store.update_task(record.task_id, clear_next_attempt=True)
+            if self._enqueue(record.task_id):
+                queued.append(record.task_id)
+        return queued
+
+    def _scheduler_loop(self, poll_seconds: float) -> None:
+        while True:
+            try:
+                self.run_due_retries()
+            except Exception as exc:  # noqa: BLE001 - keep scheduling
+                print(f"Retry scheduler error: {exc}", file=sys.stderr)
+            time.sleep(poll_seconds)
+
+    def _enqueue(self, task_id: str) -> bool:
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = _WorkerPool(self._run_task_by_id, self.workers)
+        return self._pool.submit(task_id)
+
+    def _run_task_by_id(self, task_id: str) -> None:
+        record = self.store.get_task(task_id)
+        if record is None or record.state != TaskState.WORKING:
+            return  # canceled, paused or finished meanwhile
+        role = self.registry.get(record.role)
+        if role is None:
+            return
+        self._run_loop_safe(role, record)
+
+    def _run_loop_safe(self, role: RoleConfig, record: TaskRecord) -> None:
+        """Execute _run_loop in a background worker and persist unexpected errors."""
+        try:
+            self._run_loop(role, record)
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"Background agent task {record.task_id} ({role.role}) failed: {exc}",
+                file=sys.stderr,
+            )
+            current = self.store.get_task(record.task_id) or record
+            failed = self.store.update_task(
+                record.task_id,
+                state=TaskState.FAILED,
+                message=f"Background execution failed: {exc}",
+                artifacts=current.artifacts,
+                turns_used=current.turns_used,
+            )
+            self._notify(role, failed)
+
+    # ------------------------------------------------------------------ the loop
 
     def _run_loop(self, role: RoleConfig, record: TaskRecord) -> TaskRecord:
         mcp_tools, tool_owners = self.mcp_router.list_tools_for_role(role)
@@ -227,7 +379,7 @@ class AgentExecutor:
         if role.a2a_peers:
             tools.append(self._delegate_tool_schema(role))
 
-        user_payload = {
+        user_payload: dict[str, Any] = {
             "task_id": record.task_id,
             "context_id": record.context_id,
             "action": record.action,
@@ -235,9 +387,11 @@ class AgentExecutor:
             "approved_gates": record.approved_gates,
             "artifacts": record.artifacts,
         }
+        if record.attempts > 0:
+            user_payload["note"] = RESUME_NOTE
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": build_system_prompt(role)},
-            {"role": "user", "content": json.dumps(user_payload)},
+            {"role": "user", "content": json.dumps(user_payload, default=str)},
         ]
         artifacts = list(record.artifacts)
         turns = record.turns_used
@@ -252,6 +406,9 @@ class AgentExecutor:
                     trace_id=record.context_id,
                     role=role.role,
                 )
+            except LLMTransientError as exc:
+                # The failed call did not use a turn.
+                return self._schedule_retry(role, record, artifacts, turns - 1, exc)
             except LLMError as exc:
                 failed = self.store.update_task(
                     record.task_id,
@@ -259,6 +416,7 @@ class AgentExecutor:
                     message=str(exc),
                     artifacts=artifacts,
                     turns_used=turns,
+                    clear_next_attempt=True,
                 )
                 self._notify(role, failed)
                 return failed
@@ -277,6 +435,7 @@ class AgentExecutor:
                     message=response.content or f"{role.display_name} completed task.",
                     artifacts=artifacts,
                     turns_used=turns,
+                    clear_next_attempt=True,
                 )
                 self._notify(role, completed)
                 return completed
@@ -329,9 +488,13 @@ class AgentExecutor:
                         "role": "tool",
                         "tool_call_id": tc.id,
                         "name": tc.name,
-                        "content": json.dumps(tool_output),
+                        "content": self._clip(tool_output, self.max_tool_result_chars),
                     }
                 )
+
+            # Save progress after every step: visible while running, and a restart
+            # resumes knowing what was already done.
+            self.store.update_task(record.task_id, artifacts=artifacts, turns_used=turns)
 
         escalated = self.store.update_task(
             record.task_id,
@@ -343,6 +506,51 @@ class AgentExecutor:
         )
         self._notify(role, escalated)
         return escalated
+
+    def _schedule_retry(
+        self,
+        role: RoleConfig,
+        record: TaskRecord,
+        artifacts: list[dict[str, Any]],
+        turns: int,
+        exc: LLMTransientError,
+    ) -> TaskRecord:
+        current = self.store.get_task(record.task_id) or record
+        attempts = current.attempts + 1
+        reason = str(exc)
+        if attempts >= self.max_task_attempts:
+            failed = self.store.update_task(
+                record.task_id,
+                state=TaskState.FAILED,
+                message=f"Giving up after {attempts} attempts: {reason}",
+                artifacts=artifacts,
+                turns_used=turns,
+                attempts=attempts,
+                clear_next_attempt=True,
+            )
+            self._notify(role, failed)
+            return failed
+
+        delay = min(self.retry_max_seconds, self.retry_base_seconds * (2 ** (attempts - 1)))
+        if exc.retry_after is not None:
+            delay = min(self.retry_max_seconds, max(delay, exc.retry_after))
+        next_at = (_utc_now() + timedelta(seconds=delay)).isoformat()
+        retrying = self.store.update_task(
+            record.task_id,
+            state=TaskState.WORKING,
+            message=(
+                f"LLM temporarily unavailable; retry {attempts}/{self.max_task_attempts - 1} "
+                f"in {int(delay)}s. {reason[:300]}"
+            ),
+            artifacts=artifacts,
+            turns_used=turns,
+            attempts=attempts,
+            next_attempt_at=next_at,
+        )
+        self._notify(role, retrying)
+        return retrying
+
+    # ------------------------------------------------------------------ tools
 
     def _execute_tool(
         self,
@@ -358,7 +566,7 @@ class AgentExecutor:
             target_role = str(arguments.get("target_role") or "")
             action = str(arguments.get("action") or "execute")
             summary = str(arguments.get("summary") or "")
-            handoff_artifacts = list(arguments.get("artifacts") or artifacts)
+            handoff_artifacts = list(arguments.get("artifacts") or self._handoff_context(artifacts))
             try:
                 res = self.a2a_client.delegate(
                     sender=role,
@@ -373,11 +581,12 @@ class AgentExecutor:
                         "type": "a2a_handoff",
                         "from": role.role,
                         "to": target_role,
+                        "action": action,
                         "task_id": res.get("id"),
                         "state": (res.get("status") or {}).get("state"),
                     }
                 )
-                return {"ok": True, "delegation": res}
+                return {"ok": True, "delegation": self._delegation_brief(res)}
             except A2ADelegationError as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -388,10 +597,52 @@ class AgentExecutor:
                 arguments,
                 tool_owners=tool_owners,
             )
-            artifacts.append({"type": "tool_result", "tool": tool_name, "result": res})
+            artifacts.append(
+                {
+                    "type": "tool_result",
+                    "tool": tool_name,
+                    "preview": self._clip(res, self.artifact_preview_chars),
+                }
+            )
             return {"ok": True, "result": res}
         except (MCPPermissionError, MCPError) as exc:
-            return {"ok": False, "error": str(exc)}
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 - surface to the model instead of failing the task
+            error = f"Unexpected error calling '{tool_name}': {exc}"
+        artifacts.append(
+            {
+                "type": "tool_error",
+                "tool": tool_name,
+                "error": self._clip(error, self.artifact_preview_chars),
+            }
+        )
+        return {"ok": False, "error": error}
+
+    def _handoff_context(self, artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """References worth passing to a peer: inputs, summaries and handoffs, not raw tool output."""
+        meaningful = [
+            a for a in artifacts if isinstance(a, dict) and a.get("type") not in _TOOL_ARTIFACT_TYPES
+        ]
+        return meaningful[-self.handoff_artifact_limit:]
+
+    @staticmethod
+    def _delegation_brief(res: dict[str, Any]) -> dict[str, Any]:
+        status = res.get("status") or {}
+        return {
+            "id": res.get("id"),
+            "contextId": res.get("contextId"),
+            "status": {"state": status.get("state"), "message": status.get("message")},
+        }
+
+    @staticmethod
+    def _clip(value: Any, limit: int) -> str:
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        if len(text) <= limit:
+            return text
+        return (
+            f"{text[:limit]}... [truncated {len(text) - limit} of {len(text)} chars; "
+            f"ask for a narrower query, a filter or a specific page]"
+        )
 
     @staticmethod
     def _delegate_tool_schema(role: RoleConfig) -> dict[str, Any]:
