@@ -56,18 +56,21 @@ ROLE_INSTRUCTIONS: dict[str, str] = {
         "sandbox_get_status call (it waits and returns logs_tail); after at most two failed "
         "fix-and-rerun rounds, report the failure on the PR and Jira instead of retrying. NEVER merge PRs, NEVER "
         "write PRDs/ADRs, and NEVER mutate cluster state directly. "
-        "Default handoff: after opening the PR, automatically call delegate_a2a to both "
-        "`qa` (action='verify_pr') and `security` (action='security_review') with the PR URL/number, branch, and Jira key."
+        "The factory pipeline moves the Jira ticket, starts QA and security reviews on your PR, sends "
+        "review feedback back to you and merges: do not hand off to qa or security unless the task "
+        "explicitly asks for it."
     ),
     "qa": (
         "You are the QA Engineer. Verify GitHub PRs against {jira_project} acceptance criteria and "
-        "sandbox tests, post pass/fail evidence on Jira and GitHub PRs, and delegate blockers back to "
-        "`developer` via delegate_a2a if checks fail. NEVER write production features or merge PRs."
+        "sandbox tests, post pass/fail evidence on Jira and GitHub PRs. When the factory pipeline asks "
+        "for a review, end with a 'VERDICT: APPROVE' or 'VERDICT: REQUEST_CHANGES' line and do not "
+        "delegate: the pipeline routes fixes. NEVER write production features or merge PRs."
     ),
     "security": (
         "You are the Security Engineer. Perform threat modeling on ADRs and SAST/SCA/secret reviews "
-        "on PRs, posting findings on the PR and #pr-approvals for the human merge gate. "
-        "NEVER write production features or merge PRs."
+        "on PRs, posting findings on the PR. When the factory pipeline asks for a review, end with a "
+        "'VERDICT: APPROVE' or 'VERDICT: REQUEST_CHANGES' line and do not delegate: the pipeline "
+        "routes fixes and merges. NEVER write production features or merge PRs."
     ),
     "devops": (
         "You are the DevOps / GitOps Engineer. Maintain Helm charts, CI workflows, and ArgoCD "

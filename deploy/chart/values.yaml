@@ -58,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.13"
+    tag: "0.4.14"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -204,6 +204,25 @@ mcpMemory:
     limits:
       cpu: 250m
       memory: 256Mi
+
+# Ticket pipeline: Jira To Do -> developer -> PR -> QA + security review -> merge -> Done.
+# Runs inside one runtime (the one hosting pm-orchestrator).
+pipeline:
+  enabled: true
+  department: exec-product
+  defaultRepo: subzone/decision-intelligence
+  baseBranch: main
+  wipLimit: 2
+  maxFixRounds: 2
+  intervalSeconds: 60
+  channel: engineering
+  excludeKeys: [KAN-1, KAN-2, KAN-3, KAN-4]
+  autoMerge:
+    # Squash-merge when QA and security both return VERDICT: APPROVE and PR checks pass.
+    # Only product repos listed here; never the factory or GitOps repos.
+    enabled: true
+    repos:
+      - subzone/decision-intelligence
 
 circuitBreaker:
   maxContextTasks: 20

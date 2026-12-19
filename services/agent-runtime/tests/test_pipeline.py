@@ -1,0 +1,248 @@
+"""Ticket pipeline tests against a simulated Jira, GitHub and agent runtimes."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import Any
+
+from ai_factory.workflow import PipelineStore, TicketPipeline
+
+REPO = "subzone/decision-intelligence"
+
+
+class World:
+    """Fake Jira + GitHub (via MCP) and agent runtimes (via A2A)."""
+
+    def __init__(self) -> None:
+        self.issues: dict[str, dict[str, Any]] = {}
+        self.prs: list[dict[str, Any]] = []
+        self.tasks: dict[str, dict[str, Any]] = {}
+        self.sent: list[dict[str, Any]] = []
+        self.comments: list[tuple[str, str]] = []
+        self.merged: list[int] = []
+        self.checks: dict[str, Any] = {"state": "pending", "total_count": 0}
+        self.branches_with_commits: set[str] = set()
+        self.events: list[dict[str, Any]] = []
+
+    def add_issue(self, key: str, status: str = "To Do", description: str = "") -> None:
+        self.issues[key] = {"key": key, "summary": f"Build {key}", "status": {"name": status},
+                            "description": description, "parent": {"key": "KAN-6"}}
+
+    # --- MCP
+    def mcp(self, url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+        name = payload["params"]["name"]
+        args = payload["params"]["arguments"]
+        out: Any
+        if name == "jira_search":
+            wanted = [s.strip().strip('"') for s in args["jql"].split("status in (")[1].split(")")[0].split(",")]
+            out = {"issues": [i for i in self.issues.values() if i["status"]["name"] in wanted]}
+        elif name == "jira_get_transitions":
+            out = [{"id": str(n), "name": s} for n, s in enumerate(["To Do", "In Progress", "In Review", "Done"])]
+        elif name == "jira_transition_issue":
+            names = ["To Do", "In Progress", "In Review", "Done"]
+            self.issues[args["issue_key"]]["status"]["name"] = names[int(args["transition_id"])]
+            out = {"message": "ok"}
+        elif name == "jira_add_comment":
+            self.comments.append((args["issue_key"], args["body"]))
+            out = {"id": "c1"}
+        elif name == "list_pull_requests":
+            out = self.prs
+        elif name == "create_pull_request":
+            if args["head"] not in self.branches_with_commits:
+                return 200, {"result": {"isError": True, "content": [{"type": "text", "text": "No commits between main and head"}]}}
+            pr = {"number": len(self.prs) + 1, "title": args["title"], "state": "open", "merged_at": None,
+                  "head": {"ref": args["head"]}, "html_url": f"https://github.com/{REPO}/pull/{len(self.prs) + 1}",
+                  "mergeable": True}
+            self.prs.append(pr)
+            out = pr
+        elif name == "get_pull_request":
+            out = next(p for p in self.prs if p["number"] == args["pull_number"])
+        elif name == "get_pull_request_status":
+            out = self.checks
+        elif name == "merge_pull_request":
+            pr = next(p for p in self.prs if p["number"] == args["pull_number"])
+            pr.update(state="closed", merged_at="2026-12-19T10:00:00Z", merged=True)
+            self.merged.append(pr["number"])
+            out = {"merged": True}
+        else:
+            raise AssertionError(f"unexpected tool {name}")
+        return 200, {"result": {"content": [{"type": "text", "text": json.dumps(out)}]}}
+
+    # --- A2A
+    def a2a(self, url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
+        method, params = payload["method"], payload["params"]
+        role = url.rstrip("/").split("/")[-2]
+        if method == "message/send":
+            tid = f"{role}-{len(self.sent) + 1}"
+            self.tasks[tid] = {"role": role, "state": "working", "message": "", "contextId": params["contextId"],
+                               "summary": params["prompt"][:200]}
+            self.sent.append({"role": role, "action": params["action"], "prompt": params["prompt"], "id": tid})
+            return 200, {"result": {"id": tid, "status": {"state": "working"}}}
+        if method == "tasks/get":
+            t = self.tasks.get(params["id"])
+            if t is None:
+                return 404, {"error": {"code": -32004}}
+            return 200, {"result": {"id": params["id"], "status": {"state": t["state"], "message": t["message"]}}}
+        if method == "tasks/cancel":
+            self.tasks[params["id"]]["state"] = "canceled"
+            return 200, {"result": {}}
+        raise AssertionError(method)
+
+    def get(self, url: str, timeout: int) -> tuple[int, dict[str, Any]]:
+        tasks = [{"id": tid, **t} for tid, t in self.tasks.items() if t["state"] == "working" and t["role"] == "developer"]
+        return 200, {"tasks": tasks}
+
+    def finish(self, role: str, message: str, state: str = "completed") -> None:
+        for s in reversed(self.sent):
+            if s["role"] == role and self.tasks[s["id"]]["state"] == "working":
+                self.tasks[s["id"]].update(state=state, message=message)
+                return
+        raise AssertionError(f"no working {role} task")
+
+
+class TicketPipelineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.w = World()
+        self.store = PipelineStore(":memory:")
+
+    def pipeline(self, **kw: Any) -> TicketPipeline:
+        defaults: dict[str, Any] = dict(
+            store=self.store, mcp_endpoints={"github": "http://gh", "atlassian": "http://jira"},
+            mcp_transport=self.w.mcp, a2a_transport=self.w.a2a, http_get=self.w.get,
+            peer_urls={"developer": "http://eng", "qa": "http://eng", "security": "http://eng"},
+            default_base_url="http://exec", notifier=self.w.events.append, default_repo=REPO,
+            auto_merge=True, auto_merge_repos=frozenset({REPO}), exclude_keys=frozenset({"KAN-1"}),
+        )
+        defaults.update(kw)
+        return TicketPipeline(**defaults)
+
+    def test_full_flow_from_todo_to_merged_and_done(self) -> None:
+        self.w.add_issue("KAN-10")
+        self.w.add_issue("KAN-1")  # excluded starter task
+        p = self.pipeline()
+
+        p.tick()
+        self.assertEqual(self.w.issues["KAN-10"]["status"]["name"], "In Progress")
+        self.assertEqual([s["role"] for s in self.w.sent], ["developer"])
+        self.assertIn("feat/kan-10", self.w.sent[0]["prompt"])
+        self.assertEqual(self.w.issues["KAN-1"]["status"]["name"], "To Do")
+
+        p.tick()  # developer still working: nothing new
+        self.assertEqual(len(self.w.sent), 1)
+
+        # Developer finished but forgot the PR: the pipeline opens it.
+        self.w.branches_with_commits.add("feat/kan-10")
+        self.w.finish("developer", "Implemented the endpoint.")
+        p.tick()
+        self.assertEqual(len(self.w.prs), 1)
+        self.assertEqual(self.w.issues["KAN-10"]["status"]["name"], "In Review")
+        self.assertEqual(sorted(s["role"] for s in self.w.sent[1:]), ["qa", "security"])
+        self.assertIn(("KAN-10", f"Pull request: https://github.com/{REPO}/pull/1"), self.w.comments)
+
+        self.w.finish("qa", "Tests pass.\nVERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.merged, [])  # security still reviewing
+        self.w.finish("security", "No findings.\nVERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.merged, [1])
+        self.assertEqual(self.w.issues["KAN-10"]["status"]["name"], "Done")
+        self.assertEqual(self.store.get("KAN-10").stage, "done")  # type: ignore[union-attr]
+        done_posts = [e for e in self.w.events if e.get("event") == "status"]
+        self.assertEqual(done_posts[-1]["status"]["state"], "completed")
+        self.assertIn("merged PR #1", done_posts[-1]["status"]["message"])
+
+    def test_requested_changes_go_back_to_developer_then_merge(self) -> None:
+        self.w.add_issue("KAN-11")
+        p = self.pipeline()
+        p.tick()
+        self.w.branches_with_commits.add("feat/kan-11")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.finish("qa", "test_export fails\nVERDICT: REQUEST_CHANGES fix test_export")
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()
+        fix = self.w.sent[-1]
+        self.assertEqual((fix["role"], fix["action"]), ("developer", "fix_review"))
+        self.assertIn("test_export fails", fix["prompt"])
+        self.assertEqual(self.w.issues["KAN-11"]["status"]["name"], "In Progress")
+        self.assertEqual(self.store.get("KAN-11").rounds, 1)  # type: ignore[union-attr]
+
+        self.w.finish("developer", "fixed")
+        p.tick()  # existing PR found -> re-review, no second PR
+        self.assertEqual(len(self.w.prs), 1)
+        self.w.finish("qa", "VERDICT: APPROVE")
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.merged, [1])
+
+    def test_wip_limit_and_adoption_without_duplicates(self) -> None:
+        self.w.add_issue("KAN-14", status="In Progress")
+        self.w.add_issue("KAN-8", status="In Review")
+        self.w.add_issue("KAN-20")
+        self.w.prs.append({"number": 1, "title": "Analytics dashboard (KAN-8)", "state": "open", "merged_at": None,
+                           "head": {"ref": "feat/kan-8-analytics-dashboard"}, "html_url": f"https://github.com/{REPO}/pull/1"})
+        # A developer is already on KAN-14 (dispatched by the old heartbeat).
+        self.w.tasks["old-dev"] = {"role": "developer", "state": "working", "message": "", "contextId": "heartbeat-x",
+                                   "summary": "Implement Jira KAN-14: GitHub ingestion"}
+        p = self.pipeline(wip_limit=2)
+        p.tick()
+        kan8 = self.store.get("KAN-8")
+        assert kan8 is not None
+        self.assertEqual((kan8.stage, kan8.pr_number, kan8.branch), ("review", 1, "feat/kan-8-analytics-dashboard"))
+        self.assertEqual(self.store.get("KAN-14").dev_task, "old-dev")  # type: ignore[union-attr]
+        self.assertEqual(sorted(s["role"] for s in self.w.sent), ["qa", "security"])  # no developer dispatch
+        self.assertIsNone(self.store.get("KAN-20"))  # WIP full (2 active)
+
+    def test_no_verdict_is_reasked_and_unlisted_repo_is_not_merged(self) -> None:
+        self.w.add_issue("KAN-30", description="Target repository: subzone/other-service")
+        p = self.pipeline()
+        p.tick()
+        self.assertEqual(self.store.get("KAN-30").repo, "subzone/other-service")  # type: ignore[union-attr]
+        self.w.branches_with_commits.add("feat/kan-30")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.finish("qa", "Looks fine to me.")  # no verdict line
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.sent[-1]["role"], "qa")
+        self.assertIn("without a verdict", self.w.sent[-1]["prompt"])
+        self.w.finish("qa", "VERDICT: APPROVE")
+        p.tick()
+        item = self.store.get("KAN-30")
+        assert item is not None
+        self.assertEqual(item.stage, "blocked")
+        self.assertIn("auto-merge is not enabled", item.note)
+        self.assertEqual(self.w.merged, [])
+
+    def test_developer_without_commits_retries_once_then_blocks(self) -> None:
+        self.w.add_issue("KAN-40")
+        p = self.pipeline()
+        p.tick()
+        self.w.finish("developer", "Turn limit reached", state="input-required")
+        p.tick()
+        self.assertEqual(self.w.sent[-1]["role"], "developer")
+        self.assertEqual(self.store.get("KAN-40").retries, 1)  # type: ignore[union-attr]
+        self.w.finish("developer", "failed again", state="failed")
+        p.tick()
+        self.assertEqual(self.store.get("KAN-40").stage, "blocked")  # type: ignore[union-attr]
+        self.assertTrue(any("needs a human" in c for _, c in self.w.comments))
+
+    def test_failing_checks_send_fixes(self) -> None:
+        self.w.add_issue("KAN-50")
+        p = self.pipeline()
+        p.tick()
+        self.w.branches_with_commits.add("feat/kan-50")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.checks = {"state": "failure", "total_count": 1}
+        self.w.finish("qa", "VERDICT: APPROVE")
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.merged, [])
+        self.assertEqual(self.w.sent[-1]["action"], "fix_review")
+        self.assertIn("CI checks", self.w.sent[-1]["prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

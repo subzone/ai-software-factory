@@ -90,10 +90,12 @@ class FactoryRouter:
         registry: RoleRegistry,
         base_url: str,
         executor: AgentExecutor | None = None,
+        pipeline: Any = None,
     ) -> None:
         self.registry = registry
         self.base_url = base_url.rstrip("/")
         self.executor = executor
+        self.pipeline = pipeline
 
     def handle(
         self,
@@ -123,6 +125,10 @@ class FactoryRouter:
             }
 
         parts = [p for p in clean_path.split("/") if p]
+        if parts == ["pipeline"] and method == "GET":
+            if self.pipeline is None:
+                return HTTPStatus.NOT_FOUND, {"error": "Pipeline not enabled on this runtime"}
+            return HTTPStatus.OK, {"work_items": self.pipeline.snapshot()}
         if parts == ["tasks"]:
             if method != "GET":
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}
@@ -148,6 +154,7 @@ class FactoryRouter:
                         "action": r.action,
                         "state": r.state.value,
                         "message": r.message[:300],
+                        "summary": r.prompt[:200],
                         "turns_used": r.turns_used,
                         "attempts": r.attempts,
                         "next_attempt_at": r.next_attempt_at,
@@ -368,13 +375,48 @@ def make_handler(router: FactoryRouter) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
+    """The Jira-to-merge pipeline runs on one runtime only (FACTORY_PIPELINE_ENABLED)."""
+    if os.environ.get("FACTORY_PIPELINE_ENABLED", "").strip().lower() not in {"1", "true", "yes"}:
+        return None
+    from .a2a_client import parse_peer_urls_env
+    from .workflow import PipelineStore, TicketPipeline
+
+    def _csv(name: str) -> frozenset[str]:
+        return frozenset(x.strip() for x in os.environ.get(name, "").split(",") if x.strip())
+
+    db_dir = os.path.dirname(os.environ.get("FACTORY_DB_PATH", "") or "")
+    return TicketPipeline(
+        store=PipelineStore(os.path.join(db_dir, "pipeline.db") if db_dir else ":memory:"),
+        mcp_endpoints=dict(executor.mcp_router.endpoints),
+        mcp_transport=executor.mcp_router._transport,
+        a2a_transport=executor.a2a_client._transport,
+        peer_urls=parse_peer_urls_env(os.environ.get("A2A_PEER_URLS", "")),
+        default_base_url=base_url,
+        notifier=executor.bridge_notifier,
+        project=os.environ.get("FACTORY_PIPELINE_PROJECT", "KAN"),
+        default_repo=os.environ.get("FACTORY_PIPELINE_DEFAULT_REPO", ""),
+        base_branch=os.environ.get("FACTORY_PIPELINE_BASE_BRANCH", "main"),
+        wip_limit=_env_int("FACTORY_PIPELINE_WIP_LIMIT", 2),
+        max_rounds=_env_int("FACTORY_PIPELINE_MAX_FIX_ROUNDS", 2),
+        auto_merge=os.environ.get("FACTORY_AUTO_MERGE", "").strip().lower() in {"1", "true", "yes"},
+        auto_merge_repos=_csv("FACTORY_AUTO_MERGE_REPOS"),
+        channel=os.environ.get("FACTORY_PIPELINE_CHANNEL", "engineering"),
+        exclude_keys=_csv("FACTORY_PIPELINE_EXCLUDE"),
+    )
+
+
 def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
     base_url = os.environ.get("FACTORY_BASE_URL", f"http://127.0.0.1:{port}")
     registry = load_registry_from_env()
     executor = build_executor_from_env(registry, base_url)
     executor.start_background(poll_seconds=_env_float("FACTORY_RETRY_POLL_SECONDS", 5.0))
-    router = FactoryRouter(registry=registry, base_url=base_url, executor=executor)
+    pipeline = build_pipeline_from_env(executor, base_url)
+    if pipeline is not None:
+        pipeline.start(interval_seconds=_env_float("FACTORY_PIPELINE_INTERVAL_SECONDS", 60.0))
+        print(f"Ticket pipeline enabled for {pipeline.project} (WIP {pipeline.wip_limit}, auto-merge {sorted(pipeline.auto_merge_repos)})")
+    router = FactoryRouter(registry=registry, base_url=base_url, executor=executor, pipeline=pipeline)
     server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(router))
     print(f"AI Factory A2A runtime listening on :{port} with roles={registry.role_ids}")
     server.serve_forever()

@@ -78,6 +78,32 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            {{- with $root.Values.pipeline }}
+            {{- if and .enabled (eq $deptName .department) }}
+            - name: FACTORY_PIPELINE_ENABLED
+              value: "true"
+            - name: FACTORY_PIPELINE_PROJECT
+              value: {{ $root.Values.atlassian.jiraProjectKey | default "KAN" | quote }}
+            - name: FACTORY_PIPELINE_DEFAULT_REPO
+              value: {{ .defaultRepo | quote }}
+            - name: FACTORY_PIPELINE_BASE_BRANCH
+              value: {{ .baseBranch | quote }}
+            - name: FACTORY_PIPELINE_WIP_LIMIT
+              value: {{ .wipLimit | quote }}
+            - name: FACTORY_PIPELINE_MAX_FIX_ROUNDS
+              value: {{ .maxFixRounds | quote }}
+            - name: FACTORY_PIPELINE_INTERVAL_SECONDS
+              value: {{ .intervalSeconds | quote }}
+            - name: FACTORY_PIPELINE_CHANNEL
+              value: {{ .channel | quote }}
+            - name: FACTORY_PIPELINE_EXCLUDE
+              value: {{ join "," .excludeKeys | quote }}
+            - name: FACTORY_AUTO_MERGE
+              value: {{ .autoMerge.enabled | quote }}
+            - name: FACTORY_AUTO_MERGE_REPOS
+              value: {{ join "," .autoMerge.repos | quote }}
+            {{- end }}
+            {{- end }}
             - name: A2A_PEER_URLS
               value: {{ include "ai-factory.peerUrlsJson" $root | quote }}
             - name: MCP_GITHUB_URL

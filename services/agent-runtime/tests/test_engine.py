@@ -295,7 +295,7 @@ class EngineUnitTests(unittest.TestCase):
         self.assertIn("delegate_a2a", build_system_prompt(cto))
         self.assertIn("target_role='cto'", build_system_prompt(pm))
         self.assertIn("target_role='developer'", build_system_prompt(orch))
-        self.assertIn("verify_pr", build_system_prompt(dev))
+        self.assertIn("factory pipeline", build_system_prompt(dev))
 
         def timeout_transport(url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
             self.assertEqual(timeout, 240)
