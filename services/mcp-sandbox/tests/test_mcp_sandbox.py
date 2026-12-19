@@ -27,7 +27,7 @@ class MCPSandboxTests(unittest.TestCase):
             self.api_calls.append((method, path, payload))
             if method == "POST":
                 return 201, {"metadata": {"name": payload["metadata"]["name"]}}  # type: ignore[index]
-            if method == "GET" and path.endswith("/log"):
+            if method == "GET" and "/log?" in path:
                 return 200, "X" * (MAX_LOG_BYTES + 2048)
             if method == "GET" and "pods?" in path:
                 return 200, {"items": [{"metadata": {"name": "sbx-pod-1"}}]}
@@ -44,6 +44,39 @@ class MCPSandboxTests(unittest.TestCase):
             transport=fake_kube,
         )
         self.router = MCPSandboxRouter(self.runner)
+
+    def test_status_waits_and_includes_logs_from_main_container(self) -> None:
+        phases = iter(["Running", "Running", "Failed"])
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def kube(method, path, payload, headers, timeout):
+            calls.append(path)
+            if "/log?" in path:
+                return 200, "E   ModuleNotFoundError: No module named 'fastapi'\n"
+            if "pods?" in path:
+                return 200, {"items": [{"metadata": {"name": "sbx-9"},
+                                        "spec": {"containers": [{"name": "wait"}, {"name": "main"}]}}]}
+            return 200, {"status": {"phase": next(phases), "message": "Error (exit code 2)"}}
+
+        runner = KubernetesSandboxRunner(namespace="ns", token="t", transport=kube, sleep_fn=sleeps.append)
+        out = runner.status(run_id="sbx-9", wait_seconds=25)
+        self.assertEqual(out["phase"], "Failed")
+        self.assertTrue(out["finished"])
+        self.assertIn("ModuleNotFoundError", out["logs_tail"])
+        self.assertEqual(len(sleeps), 2)
+        log_path = next(p for p in calls if "/log?" in p)
+        self.assertIn("container=main", log_path)
+
+        def gone(method, path, payload, headers, timeout):
+            if "/log?" in path:
+                return 404, {"kind": "Status", "reason": "NotFound"}
+            if "pods?" in path:
+                return 200, {"items": []}
+            return 200, {"status": {"phase": "Failed"}}
+
+        runner2 = KubernetesSandboxRunner(namespace="ns", token="t", transport=gone, sleep_fn=lambda s: None)
+        self.assertIn("no longer exists", runner2.status(run_id="sbx-old")["logs_tail"])
 
     def test_manifests_enforce_non_root_and_disable_istio_injection(self) -> None:
         wf = build_argo_workflow_manifest(

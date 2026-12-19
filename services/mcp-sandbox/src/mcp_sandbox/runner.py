@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -193,7 +194,9 @@ class KubernetesSandboxRunner:
         token: str | None = None,
         ca_cert_path: str | None = None,
         transport: KubeTransportFn | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
+        self._sleep = sleep_fn
         self.namespace = namespace
         self.mode = mode
         self.default_image = default_image
@@ -309,8 +312,9 @@ class KubernetesSandboxRunner:
             "manifest": manifest,
         }
 
-    def status(self, *, run_id: str, mode: str | None = None) -> dict[str, Any]:
-        chosen_mode = mode or self.mode
+    FINISHED_PHASES = ("Succeeded", "Failed", "Error")
+
+    def _status_once(self, run_id: str, chosen_mode: str) -> dict[str, Any]:
         if chosen_mode == "k8s-job":
             api_path = f"/apis/batch/v1/namespaces/{self.namespace}/jobs/{run_id}"
         else:
@@ -318,18 +322,63 @@ class KubernetesSandboxRunner:
         code, body = self._transport("GET", api_path, None, self._headers(), 15)
         if code >= 400:
             raise RuntimeError(f"Sandbox status lookup failed ({code}): {body}")
-        st = body.get("status") or {} if isinstance(body, dict) else {}
-        phase = st.get("phase") or (
-            "Succeeded" if st.get("succeeded") else ("Failed" if st.get("failed") else "Running")
-        )
-        return {"run_id": run_id, "namespace": self.namespace, "phase": phase, "raw_status": st}
+        return body.get("status") or {} if isinstance(body, dict) else {}
 
-    def logs(self, *, run_id: str, pod_name: str | None = None) -> dict[str, Any]:
+    def status(
+        self, *, run_id: str, mode: str | None = None, wait_seconds: float = 0
+    ) -> dict[str, Any]:
+        """Phase of a run. Waits up to wait_seconds for it to finish; a finished run
+        includes the tail of its output, so the caller sees why tests failed."""
+        chosen_mode = mode or self.mode
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while True:
+            st = self._status_once(run_id, chosen_mode)
+            phase = st.get("phase") or (
+                "Succeeded" if st.get("succeeded") else ("Failed" if st.get("failed") else "Running")
+            )
+            if phase in self.FINISHED_PHASES or time.monotonic() >= deadline:
+                break
+            self._sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+        out: dict[str, Any] = {
+            "run_id": run_id,
+            "namespace": self.namespace,
+            "phase": phase,
+            "finished": phase in self.FINISHED_PHASES,
+            "message": st.get("message"),
+        }
+        if out["finished"]:
+            try:
+                out["logs_tail"] = self.logs(run_id=run_id, mode=chosen_mode, tail_lines=120)["logs"]
+            except RuntimeError as exc:
+                out["logs_tail"] = f"(logs unavailable: {exc})"
+        else:
+            out["hint"] = "Still running; call sandbox_get_status again (it waits up to 25s)."
+        keys = ("phase", "message", "startedAt", "finishedAt", "progress", "succeeded", "failed")
+        out["raw_status"] = {k: st.get(k) for k in keys if st.get(k) is not None}
+        return out
+
+    def logs(
+        self,
+        *,
+        run_id: str,
+        pod_name: str | None = None,
+        mode: str | None = None,
+        tail_lines: int = 300,
+    ) -> dict[str, Any]:
+        chosen_mode = mode or self.mode
+        # Argo workflow pods run "wait" + "main"; job pods run "sandbox". The log API
+        # needs a container name when a pod has more than one.
+        container = "sandbox" if chosen_mode == "k8s-job" else "main"
         target_pod = pod_name or run_id
         if not pod_name:
+            selector = (
+                f"job-name%3D{run_id}"
+                if chosen_mode == "k8s-job"
+                else f"workflows.argoproj.io/workflow%3D{run_id}"
+            )
             code, pod_list = self._transport(
                 "GET",
-                f"/api/v1/namespaces/{self.namespace}/pods?labelSelector=workflows.argoproj.io/workflow%3D{run_id}",
+                f"/api/v1/namespaces/{self.namespace}/pods?labelSelector={selector}",
                 None,
                 self._headers(),
                 15,
@@ -338,17 +387,27 @@ class KubernetesSandboxRunner:
                 items = pod_list.get("items") or []
                 if items:
                     target_pod = str(items[0]["metadata"]["name"])
+                    spec = items[0].get("spec") or {}
+                    names = [c.get("name") for c in spec.get("containers") or []]
+                    if names and container not in names:
+                        container = str(names[-1])
         code, raw = self._transport(
             "GET",
-            f"/api/v1/namespaces/{self.namespace}/pods/{target_pod}/log",
+            f"/api/v1/namespaces/{self.namespace}/pods/{target_pod}/log"
+            f"?container={container}&tailLines={max(1, int(tail_lines))}",
             None,
             self._headers(),
             15,
         )
+        if code == 404:
+            raise RuntimeError(
+                f"Sandbox pod for '{run_id}' no longer exists (cleaned up after "
+                f"{self.ttl_seconds}s); start a new sandbox run to see output."
+            )
         if code >= 400:
             raise RuntimeError(f"Sandbox log fetch failed ({code}): {raw}")
         text = raw if isinstance(raw, str) else json.dumps(raw)
-        return {"run_id": run_id, "pod": target_pod, "logs": truncate_logs(text)}
+        return {"run_id": run_id, "pod": target_pod, "container": container, "logs": truncate_logs(text)}
 
     def cleanup(self, *, run_id: str, mode: str | None = None) -> dict[str, Any]:
         chosen_mode = mode or self.mode

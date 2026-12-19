@@ -2,5 +2,5 @@ apiVersion: v2
 name: ai-factory
 description: GitOps-driven AI Software Factory (A2A runtime, MCP servers, RBAC, NetworkPolicies)
 type: application
-version: 0.4.12
-appVersion: "0.4.12"
+version: 0.4.13
+appVersion: "0.4.13"

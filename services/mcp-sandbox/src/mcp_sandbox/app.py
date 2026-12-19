@@ -31,19 +31,24 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
     },
     {
         "name": "sandbox_get_status",
-        "description": "Check phase/status of a running sandbox workflow or job.",
+        "description": (
+            "Check a sandbox run. Waits up to wait_seconds (default 25) for it to finish; "
+            "a finished run includes logs_tail (the end of the test output), so you can "
+            "see failures without calling sandbox_get_logs."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "mode": {"type": "string", "enum": ["argo-workflow", "k8s-job"]},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 25},
             },
             "required": ["run_id"],
         },
     },
     {
         "name": "sandbox_get_logs",
-        "description": "Fetch sandbox pod logs (truncated to 16KB).",
+        "description": "Fetch the last lines of a sandbox run's output (truncated to 16KB).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -151,6 +156,7 @@ class MCPSandboxRouter:
                 out = self.runner.status(
                     run_id=str(args["run_id"]),
                     mode=args.get("mode"),
+                    wait_seconds=max(0, min(25, int(args.get("wait_seconds", 25)))),
                 )
             elif name == "sandbox_get_logs":
                 out = self.runner.logs(
