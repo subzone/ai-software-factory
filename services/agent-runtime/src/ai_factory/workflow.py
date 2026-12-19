@@ -880,7 +880,7 @@ class TicketPipeline:
                     setattr(item, attr, self._dispatch_review(item, role, retry=True))
                     self.store.save(item)
                     return
-                self._block(item, f"{role} gave no verdict (state `{state}`)")
+                self._block(item, f"{role} gave no verdict (state `{state}`: {(message or '')[:200]})")
                 return
             results[role] = (verdict, message)
 

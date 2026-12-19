@@ -475,6 +475,15 @@ class ResilienceTests(unittest.TestCase):
         self.assertTrue(msg.startswith("VERDICT: REQUEST_CHANGES"))
         self.assertIn("package imports", msg)
 
+    def test_pipeline_tasks_are_exempt_from_the_context_circuit_breaker(self) -> None:
+        ex = self._executor(lambda u, h, p, t: (200, _llm_reply("VERDICT: APPROVE")), max_context_tasks=2)
+        for _ in range(3):
+            rec = ex.submit_task("qa", {"prompt": "review", "contextId": "jira-KAN-1", "fromRole": "pipeline"})
+            self.assertEqual(rec.state, TaskState.COMPLETED)
+        halted = ex.submit_task("qa", {"prompt": "review", "contextId": "jira-KAN-1"})
+        self.assertEqual(halted.state, TaskState.INPUT_REQUIRED)
+        self.assertIn("Circuit breaker", halted.message)
+
     def test_rate_gate_paces_model_calls(self) -> None:
         from ai_factory.llm import RateGate
 

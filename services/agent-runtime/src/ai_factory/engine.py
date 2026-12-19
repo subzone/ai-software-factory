@@ -198,7 +198,9 @@ class AgentExecutor:
             # The pipeline owns handoffs: this task must not delegate to other agents.
             artifacts.append({"type": "pipeline_task"})
 
-        if context_id:
+        if context_id and params.get("fromRole") != "pipeline":
+            # The breaker stops runaway agent-to-agent delegation. Pipeline tasks are bounded by the
+            # pipeline's own round and retry limits, so a long-lived ticket must not trip it.
             existing = self.store.list_tasks(
                 context_id=context_id, limit=self.max_context_tasks + 1
             )

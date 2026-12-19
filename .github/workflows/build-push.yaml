@@ -51,7 +51,7 @@ jobs:
           tags: |
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
-            type=raw,value=0.4.27,enable={{is_default_branch}}
+            type=raw,value=0.4.28,enable={{is_default_branch}}
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
