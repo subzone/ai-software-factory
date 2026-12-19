@@ -270,6 +270,43 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(rec.state, TaskState.COMPLETED)
         self.assertEqual(snapshots, [(1, 1), (2, 2)])
 
+    def test_approving_turn_limit_pause_grants_fresh_budget(self) -> None:
+        calls = 0
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "jira_search", "description": "search"}]}}
+            return 200, {"result": {"ok": True}}
+
+        def fake_llm(url, headers, payload, timeout):
+            nonlocal calls
+            calls += 1
+            if calls <= 16:  # pm-orchestrator max_turns is 20: keep calling tools past it
+                return 200, _llm_reply(tool_calls=[_tool_call("jira_search", {}, f"c{calls}")])
+            return 200, _llm_reply("finished with the extra budget")
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(fake_llm, router)
+        pm = self.registry.get("pm-orchestrator")
+        assert pm is not None
+        rec = self.store.create_task(role="pm-orchestrator", action="plan", prompt="p", state=TaskState.WORKING)
+        self.store.update_task(rec.task_id, turns_used=pm.max_turns - 4)
+        paused = ex._run_loop(pm, self.store.get_task(rec.task_id))  # type: ignore[arg-type]
+        self.assertEqual((paused.state, paused.hitl_gate), (TaskState.INPUT_REQUIRED, "strategic_pivot"))
+        self.assertEqual(paused.turns_used, pm.max_turns)
+
+        resumed = ex.resume_task(rec.task_id, decision="approve", reviewer="milenko")
+        self.assertEqual(resumed.state, TaskState.COMPLETED)
+        self.assertLess(resumed.turns_used, pm.max_turns)
+
+    def test_developer_has_no_filesystem_mcp_and_must_push_to_github(self) -> None:
+        from ai_factory.prompts import build_system_prompt
+
+        dev = self.registry.get("developer")
+        assert dev is not None
+        self.assertNotIn("filesystem", dev.allowed_mcps)
+        self.assertIn("push_files", build_system_prompt(dev))
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:

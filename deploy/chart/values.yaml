@@ -58,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.9"
+    tag: "0.4.10"
     pullPolicy: IfNotPresent
   port: 8080
   resources:
@@ -337,7 +337,6 @@ roles:
       - github
       - atlassian
       - sandbox
-      - filesystem
       - memory
     hitl_gates:
       - pr_merge

@@ -116,7 +116,6 @@ roles:
       - github
       - atlassian
       - sandbox
-      - filesystem
       - memory
     hitl_gates:
       - pr_merge

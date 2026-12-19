@@ -213,12 +213,16 @@ class AgentExecutor:
         if normalized not in {"approve", "request_changes", "reject"}:
             raise ValueError(f"Unsupported HITL decision: {decision}")
 
+        paused_on_turn_limit = record.turns_used >= role.max_turns
         record = self.store.record_hitl_decision(
             task_id,
             decision=normalized,
             reviewer=reviewer,
             feedback=feedback,
         )
+        if paused_on_turn_limit and normalized != "reject":
+            # Continuing after "turn limit reached" means: grant a fresh turn budget.
+            record = self.store.update_task(task_id, turns_used=0)
 
         if normalized == "reject":
             record = self.store.update_task(
