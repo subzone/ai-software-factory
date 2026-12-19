@@ -21,6 +21,8 @@ class World:
         self.sent: list[dict[str, Any]] = []
         self.comments: list[tuple[str, str]] = []
         self.merged: list[int] = []
+        self.updates: list[int] = []
+        self.created: list[dict[str, Any]] = []
         self.checks: dict[str, Any] = {"state": "pending", "total_count": 0}
         self.branches_with_commits: set[str] = set()
         self.events: list[dict[str, Any]] = []
@@ -76,6 +78,21 @@ class World:
             out = next(p for p in self.prs if p["number"] == args["pull_number"])
         elif name == "get_pull_request_status":
             out = self.checks
+        elif name == "update_pull_request_branch":
+            pr = next(p for p in self.prs if p["number"] == args["pull_number"])
+            self.updates.append(pr["number"])
+            if pr.get("conflict"):
+                return 200, {"result": {"isError": True, "content": [{"type": "text", "text": "merge conflict between base and head"}]}}
+            if not pr.get("behind"):
+                return 200, {"result": {"isError": True, "content": [{"type": "text", "text": "There are no new commits on the base branch."}]}}
+            pr["behind"] = False
+            out = {"message": "Updating pull request branch."}
+        elif name == "jira_get_issue":
+            out = self.issues.get(args["issue_key"], {})
+        elif name == "jira_create_issue":
+            key = f"KAN-{900 + len(self.created)}"
+            self.created.append({"key": key, **args})
+            out = {"issue": {"key": key}}
         elif name == "merge_pull_request":
             pr = next(p for p in self.prs if p["number"] == args["pull_number"])
             pr.update(state="closed", merged_at="2026-12-19T10:00:00Z", merged=True)
@@ -201,10 +218,14 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.finish("developer", "fixed")
         p.tick()  # existing PR found -> re-review, no second PR
         self.assertEqual(len(self.w.prs), 1)
-        self.w.finish("qa", "VERDICT: APPROVE")
-        self.w.finish("security", "VERDICT: APPROVE")
+        self.assertEqual(self.w.sent[-1]["role"], "qa")  # security approval stands
+        self.assertIn("RE-REVIEW", self.w.sent[-1]["prompt"])
+        self.assertIn("test_export fails", self.w.sent[-1]["prompt"])
+        self.w.finish("qa", "VERDICT: APPROVE\nFOLLOW_UP: add pagination tests")
         p.tick()
         self.assertEqual(self.w.merged, [1])
+        self.assertEqual(len(self.w.created), 1)
+        self.assertIn("add pagination tests", self.w.created[0]["summary"])
 
     def test_wip_limit_and_adoption_without_duplicates(self) -> None:
         self.w.add_issue("KAN-14", status="In Progress")
@@ -372,6 +393,31 @@ class TicketPipelineTests(unittest.TestCase):
         board = p.render_board()
         self.assertIn("**Epics**", board)
         self.assertIn("⛔ blocked", board)
+
+    def test_branch_updated_then_conflicts_resolved_before_merge(self) -> None:
+        self.w.add_issue("KAN-90")
+        p = self.pipeline()
+        p.tick()
+        self.w.branches_with_commits.add("feat/kan-90")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.prs[0]["behind"] = True
+        self.w.finish("qa", "VERDICT: APPROVE")
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()  # behind main -> branch updated, merge waits one check
+        self.assertEqual(self.w.merged, [])
+        self.w.prs[0]["conflict"] = True  # main moved again and now conflicts
+        p.tick()
+        fix = self.w.sent[-1]
+        self.assertEqual((fix["role"], fix["action"]), ("developer", "resolve_conflicts"))
+        self.assertEqual(self.store.get("KAN-90").fix_kind, "conflict")  # type: ignore[union-attr]
+        self.w.prs[0]["conflict"] = False
+        self.w.finish("developer", "resolved")
+        p.tick()
+        self.assertEqual(self.w.sent[-1]["role"], "qa")  # only QA re-tests after a conflict fix
+        self.w.finish("qa", "VERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.w.merged, [1])
 
     def test_ticket_closed_in_jira_is_dropped_and_agents_stopped(self) -> None:
         self.w.add_issue("KAN-80")

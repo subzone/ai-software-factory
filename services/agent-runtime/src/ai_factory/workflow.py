@@ -48,7 +48,9 @@ EPIC_STAGES = ("prd", "prd_review", "adr", "adr_review", "breakdown", "building"
 _PAGE_URL_RE = re.compile(r"PAGE_URL\W*(https?://[^\s*`)>\]]+)")
 _WIKI_URL_RE = re.compile(r"https://[\w.-]+\.atlassian\.net/wiki/[^\s*`)>\]]+")
 _PAGE_ID_RE = re.compile(r"(?:page[ _-]?id|pageId=|/pages/)\W*(\d{4,})", re.IGNORECASE)
-_VERDICT_RE = re.compile(r"VERDICT:\s*(APPROVE|REQUEST[_ ]CHANGES)", re.IGNORECASE)
+_VERDICT_RE = re.compile(r"VERDICT:\W*(APPROVE|REQUEST[_ ]CHANGES)", re.IGNORECASE)
+_FOLLOW_UP_RE = re.compile(r"^\W*FOLLOW[_ -]?UP\W*:?\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+REVIEW_ROLES = (("qa", "qa_task"), ("security", "sec_task"))
 _REPO_RE = re.compile(r"\b(subzone/[A-Za-z0-9_.-]*[A-Za-z0-9_])")
 _TASK_DONE = ("completed", "failed", "canceled", "rejected", "input-required")
 
@@ -77,6 +79,21 @@ class WorkItem:
     retries: int = 0
     note: str = ""
     updated_at: str = field(default_factory=_now)
+    approved: str = ""   # comma-separated reviewer roles whose approval still stands
+    feedback: str = ""   # JSON {role: last requested changes}
+    fix_kind: str = ""   # "", "review" or "conflict"
+
+    def approvals(self) -> set[str]:
+        return {r for r in self.approved.split(",") if r}
+
+    def set_approvals(self, roles: set[str]) -> None:
+        self.approved = ",".join(sorted(roles))
+
+    def feedback_map(self) -> dict[str, str]:
+        try:
+            return dict(json.loads(self.feedback or "{}"))
+        except (ValueError, TypeError):
+            return {}
 
 
 @dataclass
@@ -99,7 +116,7 @@ class Initiative:
 class PipelineStore:
     COLUMNS = (
         "key", "summary", "repo", "branch", "stage", "pr_number", "pr_url", "dev_task",
-        "qa_task", "sec_task", "rounds", "retries", "note", "updated_at",
+        "qa_task", "sec_task", "rounds", "retries", "note", "updated_at", "approved", "feedback", "fix_kind",
     )
 
     def __init__(self, path: str = ":memory:") -> None:
@@ -117,6 +134,10 @@ class PipelineStore:
                     key TEXT PRIMARY KEY, summary TEXT, stage TEXT, prd_url TEXT, adr_url TEXT,
                     task_a TEXT, task_b TEXT, rounds INTEGER, retries INTEGER, note TEXT, updated_at TEXT)"""
             )
+            wcols = {r[1] for r in self._conn.execute("PRAGMA table_info(work_items)")}
+            for col in ("approved", "feedback", "fix_kind"):
+                if col not in wcols:
+                    self._conn.execute(f"ALTER TABLE work_items ADD COLUMN {col} TEXT DEFAULT ''")
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(initiatives)")}
             for col in ("docs_url", "release_url"):
                 if col not in cols:
@@ -156,7 +177,15 @@ class PipelineStore:
             row = self._conn.execute(
                 f"SELECT {','.join(self.COLUMNS)} FROM work_items WHERE key = ?", (key,)
             ).fetchone()
-        return WorkItem(*row) if row else None
+        return self._item(row) if row else None
+
+    @staticmethod
+    def _item(row: tuple[Any, ...]) -> WorkItem:
+        item = WorkItem(*row)
+        for col in ("approved", "feedback", "fix_kind"):
+            if getattr(item, col) is None:
+                setattr(item, col, "")
+        return item
 
     def save(self, item: WorkItem) -> WorkItem:
         item.updated_at = _now()
@@ -178,7 +207,7 @@ class PipelineStore:
             args = stages
         with self._lock:
             rows = self._conn.execute(sql + " ORDER BY updated_at DESC", args).fetchall()
-        return [WorkItem(*r) for r in rows]
+        return [self._item(r) for r in rows]
 
 
 class TicketPipeline:
@@ -764,6 +793,10 @@ class TicketPipeline:
         pr = self._find_pr(item) or self._open_pr(item)
         if pr:
             self._set_pr(item, pr)
+            if item.fix_kind == "conflict":
+                # Resolving conflicts changed code: QA re-runs the tests; security's approval stands.
+                item.set_approvals(item.approvals() - {"qa"})
+            item.fix_kind = ""
             self._start_reviews(item)
             return
         if item.retries < 1:
@@ -778,10 +811,11 @@ class TicketPipeline:
         self._block(item, f"developer produced no pull request (last state `{state}`: {message[:300]})")
 
     def _advance_review(self, item: WorkItem) -> None:
-        verdicts: dict[str, tuple[str, str]] = {}
-        for role, attr in (("qa", "qa_task"), ("security", "sec_task")):
+        pending = [(r, a) for r, a in REVIEW_ROLES if r not in item.approvals()]
+        results: dict[str, tuple[str, str]] = {}
+        for role, attr in pending:
             state, message = self._task_state(role, getattr(item, attr))
-            if state not in _TASK_DONE and state is not None:
+            if self._running(state):
                 return  # still reviewing
             match = _VERDICT_RE.search(message or "")
             verdict = match.group(1).upper().replace(" ", "_") if match else ""
@@ -795,17 +829,63 @@ class TicketPipeline:
                     return
                 self._block(item, f"{role} gave no verdict (state `{state}`)")
                 return
-            verdicts[role] = (verdict, message)
+            results[role] = (verdict, message)
 
-        changes = {r: m for r, (v, m) in verdicts.items() if v == "REQUEST_CHANGES"}
+        feedback = item.feedback_map()
+        approvals = item.approvals()
+        for role, (verdict, message) in results.items():
+            self._file_follow_ups(item, role, message)
+            if verdict == "APPROVE":
+                approvals.add(role)
+                feedback.pop(role, None)
+            else:
+                feedback[role] = message[-1500:]
+        item.set_approvals(approvals)
+        item.feedback = json.dumps(feedback)
+        self.store.save(item)
+
+        changes = {r: m for r, (v, m) in results.items() if v == "REQUEST_CHANGES"}
         if not changes:
             item.stage, item.retries = "merge", 0
             self.store.save(item)
-            self._notify(item, f"QA and security approved PR #{item.pr_number}")
+            self._notify(item, f"QA and security approved PR #{item.pr_number} → conflict check and merge")
             self._advance_merge(item)
             return
-        feedback = "\n\n".join(f"[{r}] {m[-1500:]}" for r, m in changes.items())
-        self._request_fixes(item, feedback, reason=f"{' and '.join(changes)} requested changes")
+        text = "\n\n".join(f"[{r}] {m[-1500:]}" for r, m in changes.items())
+        self._request_fixes(item, text, reason=f"{' and '.join(changes)} requested changes")
+
+    def _file_follow_ups(self, item: WorkItem, role: str, message: str) -> None:
+        """Non-blocking findings become low-priority Jira tasks under the same epic."""
+        items = [m.strip() for m in _FOLLOW_UP_RE.findall(message or "") if m.strip()][:3]
+        if not items:
+            return
+        epic = ""
+        try:
+            issue = self._tool("atlassian", "jira_get_issue", {"issue_key": item.key, "fields": "parent"})
+            parent = issue.get("parent") if isinstance(issue, dict) else None
+            epic = str(parent.get("key") if isinstance(parent, dict) else parent or "")
+        except PipelineError:
+            pass
+        created = []
+        for text in items:
+            fields: dict[str, Any] = {"labels": ["follow-up"], "priority": {"name": "Low"}}
+            if epic:
+                fields["parent"] = {"key": epic}
+            try:
+                res = self._tool("atlassian", "jira_create_issue", {
+                    "project_key": self.project, "issue_type": "Task",
+                    "summary": f"Follow-up from {item.key} ({role}): {text}"[:200],
+                    "description": f"Non-blocking finding from the {role} review of {item.pr_url}:\n\n{text}\n\n"
+                                   f"Target repository: {item.repo}",
+                    "additional_fields": json.dumps(fields),
+                })
+                key = (res.get("issue") or res).get("key") if isinstance(res, dict) else None
+                if key:
+                    created.append(str(key))
+            except PipelineError as exc:
+                print(f"Follow-up ticket for {item.key} failed: {exc}", file=sys.stderr)
+        if created:
+            self._notify(item, f"{role} filed non-blocking follow-ups: {', '.join(created)}")
 
     def _advance_merge(self, item: WorkItem) -> None:
         if not self.auto_merge or item.repo not in self.auto_merge_repos:
@@ -824,24 +904,54 @@ class TicketPipeline:
         if checks == "failure":
             self._request_fixes(item, "CI checks on the PR are failing; fix them.", reason="CI failing")
             return
-        if pr.get("mergeable") is False:
-            self._request_fixes(
-                item, f"The PR has merge conflicts with {self.base_branch}; rebase or merge {self.base_branch} into the branch.",
-                reason="merge conflict",
-            )
-            return
-        self._tool("github", "merge_pull_request", {
-            **self._owner_repo(item), "pull_number": item.pr_number, "merge_method": "squash",
-            "commit_title": f"{item.key}: {item.summary} (#{item.pr_number})"[:200],
-        })
+        # Conflict check: bring the branch up to date with the base branch first.
+        try:
+            self._tool("github", "update_pull_request_branch", {**self._owner_repo(item), "pull_number": item.pr_number})
+            self._notify(item, f"PR #{item.pr_number} updated with latest `{self.base_branch}`; merging on the next check")
+            return  # let GitHub recompute the merge result for the new head
+        except PipelineError as exc:
+            text = str(exc).lower()
+            if "conflict" in text:
+                self._resolve_conflicts(item, str(exc))
+                return
+            # "no new commits" / already up to date: nothing to update, go ahead.
+        try:
+            self._tool("github", "merge_pull_request", {
+                **self._owner_repo(item), "pull_number": item.pr_number, "merge_method": "squash",
+                "commit_title": f"{item.key}: {item.summary} (#{item.pr_number})"[:200],
+            })
+        except PipelineError as exc:
+            text = str(exc).lower()
+            if "not mergeable" in text or "conflict" in text:
+                self._resolve_conflicts(item, str(exc))
+                return
+            raise
         self._finish(item, pr)
+
+    def _resolve_conflicts(self, item: WorkItem, detail: str) -> None:
+        if item.retries >= 2:
+            self._block(item, f"PR #{item.pr_number} still conflicts with {self.base_branch} after 2 resolution attempts")
+            return
+        item.retries += 1
+        item.stage, item.fix_kind = "dev", "conflict"
+        self.store.save(item)
+        item.dev_task = self._send("developer", "resolve_conflicts", item, (
+            f"PR {item.pr_url} for Jira {item.key} has merge conflicts with {self.base_branch} ({detail[:200]}). "
+            f"Merge {self.base_branch} into branch {item.branch}, resolve every conflict so both the existing code "
+            f"and this ticket's changes keep working, run the tests in the sandbox, and push to {item.branch}. "
+            f"Do not open a new PR, move the ticket or hand off: the pipeline re-tests and merges. "
+            f"Finish with the files you resolved."
+        ))
+        self.store.save(item)
+        self._notify(item, f"PR #{item.pr_number} conflicts with `{self.base_branch}` → developer resolving "
+                           f"(attempt {item.retries}/2)")
 
     def _request_fixes(self, item: WorkItem, feedback: str, *, reason: str) -> None:
         if item.rounds >= self.max_rounds:
             self._block(item, f"{reason} after {item.rounds} fix rounds")
             return
         item.rounds += 1
-        item.stage, item.retries = "dev", 0
+        item.stage, item.retries, item.fix_kind = "dev", 0, "review"
         self.store.save(item)
         self._transition(item.key, "In Progress")
         item.dev_task = self._send("developer", "fix_review", item, (
@@ -891,28 +1001,46 @@ class TicketPipeline:
         self._transition(item.key, "In Review")
         if item.rounds == 0:
             self._jira_comment(item.key, f"Pull request: {item.pr_url}")
-        item.qa_task = self._dispatch_review(item, "qa")
-        item.sec_task = self._dispatch_review(item, "security")
+        approved = item.approvals()
+        reviewers = [r for r, _ in REVIEW_ROLES if r not in approved]
+        if not reviewers:
+            item.stage = "merge"
+            self.store.save(item)
+            return
+        for role, attr in REVIEW_ROLES:
+            if role in reviewers:
+                setattr(item, attr, self._dispatch_review(item, role))
         self.store.save(item)
-        self._notify(item, f"PR #{item.pr_number} {item.pr_url} → QA and security review")
+        names = " and ".join("QA" if r == "qa" else "security" for r in reviewers)
+        kept = f" ({', '.join(sorted(approved))} approval kept)" if approved else ""
+        self._notify(item, f"PR #{item.pr_number} {item.pr_url} → {names} review{kept}")
 
     def _dispatch_review(self, item: WorkItem, role: str, retry: bool = False) -> str:
         what = (
-            "Check the acceptance criteria in the Jira ticket and run the tests in the sandbox "
-            "(check them with one sandbox_get_status call)."
+            "Check this ticket's acceptance criteria and run the tests in the sandbox (check them with one "
+            "sandbox_get_status call)."
             if role == "qa"
-            else "Review the diff (get_pull_request_files) for secrets, injection, authz, unsafe "
-            "dependencies and insecure defaults."
+            else "Review the diff (get_pull_request_files) for secrets, injection, broken authz and unsafe "
+            "dependencies introduced by this PR."
+        )
+        previous = item.feedback_map().get(role, "")
+        scope = (
+            f"This is a RE-REVIEW after fixes. Check ONLY whether your earlier requested changes were addressed:\n"
+            f"{previous[-1200:]}\nDo not raise new blocking issues unless the fix introduced them. "
+            if previous else ""
         )
         again = "Your previous review ended without a verdict line. " if retry else ""
         return self._send(role, "verify_pr" if role == "qa" else "security_review", item, (
-            f"{again}Review PR {item.pr_url} (repo {item.repo}, PR #{item.pr_number}, branch {item.branch}) "
+            f"{again}{scope}Review PR {item.pr_url} (repo {item.repo}, PR #{item.pr_number}, branch {item.branch}) "
             f"for Jira {item.key}: {item.summary}. {what} Post your findings on the PR with "
-            f"create_pull_request_review (event COMMENT). Do not delegate to other agents and do not "
-            f"merge: the pipeline routes fixes and merges. End your final answer with exactly one line: "
-            f"'VERDICT: APPROVE' or 'VERDICT: REQUEST_CHANGES' followed by the required changes. "
-            f"Request changes only for real defects (failing tests, missing acceptance criteria, "
-            f"security issues), not style."
+            f"create_pull_request_review (event COMMENT). Do not delegate and do not merge.\n\n"
+            f"Verdict policy: REQUEST_CHANGES only for BLOCKING problems: failing tests, an acceptance criterion "
+            f"of THIS ticket not met, or a critical/high security vulnerability this PR introduces (secret in code, "
+            f"injection, auth bypass of an existing protection, RCE). Everything else (hardening, missing features "
+            f"that other tickets cover, style, nice-to-have tests, medium/low findings) is NOT blocking: APPROVE and "
+            f"list each as its own line 'FOLLOW_UP: <one-line task>' (max 3); the pipeline files them as Jira tasks.\n"
+            f"End your final answer with exactly one line: 'VERDICT: APPROVE' or 'VERDICT: REQUEST_CHANGES' "
+            f"followed by the blocking changes."
         ))
 
     def _send(self, role: str, action: str, item: WorkItem, prompt: str) -> str:
@@ -1080,6 +1208,9 @@ class TicketPipeline:
     def _review_marks(self, item: WorkItem) -> str:
         marks = []
         for label, role, task in (("QA", "qa", item.qa_task), ("Security", "security", item.sec_task)):
+            if role in item.approvals():
+                marks.append(f"{label} ✅")
+                continue
             state, message = self._task_state(role, task)
             verdict = _VERDICT_RE.search(message or "")
             if state not in _TASK_DONE and state is not None:
@@ -1126,7 +1257,9 @@ class TicketPipeline:
         lines += ["", f"**Tickets** · {len(active)} in flight · developer slots {developing}/{self.dev_slots}", "",
                   "| Ticket | Stage | PR | Updated |", "|---|---|---|---|"]
         for w in active:
-            if w.stage == "dev":
+            if w.stage == "dev" and w.fix_kind == "conflict":
+                stage = "🔧 resolving merge conflicts"
+            elif w.stage == "dev":
                 stage = "🛠️ developing" if not w.rounds else f"🛠️ fixing review (round {w.rounds}/{self.max_rounds})"
             elif w.stage == "review":
                 stage = f"🔍 review · {self._review_marks(w)}"
