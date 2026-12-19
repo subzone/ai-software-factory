@@ -25,9 +25,13 @@ class World:
         self.branches_with_commits: set[str] = set()
         self.events: list[dict[str, Any]] = []
 
-    def add_issue(self, key: str, status: str = "To Do", description: str = "") -> None:
+    def add_issue(self, key: str, status: str = "To Do", description: str = "", parent: str = "KAN-6") -> None:
         self.issues[key] = {"key": key, "summary": f"Build {key}", "status": {"name": status},
-                            "description": description, "parent": {"key": "KAN-6"}}
+                            "description": description, "parent": {"key": parent}, "issue_type": "Task"}
+
+    def add_epic(self, key: str, labels: list[str] | None = None) -> None:
+        self.issues[key] = {"key": key, "summary": f"Epic {key}", "status": {"name": "To Do"},
+                            "description": "", "labels": labels or [], "issue_type": "Epic", "parent": None}
 
     # --- MCP
     def mcp(self, url: str, payload: dict[str, Any], timeout: int) -> tuple[int, dict[str, Any]]:
@@ -35,8 +39,17 @@ class World:
         args = payload["params"]["arguments"]
         out: Any
         if name == "jira_search":
-            wanted = [s.strip().strip('"') for s in args["jql"].split("status in (")[1].split(")")[0].split(",")]
-            out = {"issues": [i for i in self.issues.values() if i["status"]["name"] in wanted]}
+            jql = args["jql"]
+            if "issuetype = Epic" in jql:
+                out = {"issues": [i for i in self.issues.values()
+                                  if i.get("issue_type") == "Epic" and i["status"]["name"] != "Done"]}
+            elif jql.startswith("parent = "):
+                epic = jql.split()[2]
+                out = {"issues": [i for i in self.issues.values() if (i.get("parent") or {}).get("key") == epic]}
+            else:
+                wanted = [x.strip().strip('"') for x in jql.split("status in (")[1].split(")")[0].split(",")]
+                out = {"issues": [i for i in self.issues.values() if i["status"]["name"] in wanted
+                                  and i.get("issue_type") != "Epic" and i.get("parent")]}
         elif name == "jira_get_transitions":
             out = [{"id": str(n), "name": s} for n, s in enumerate(["To Do", "In Progress", "In Review", "Done"])]
         elif name == "jira_transition_issue":
@@ -83,7 +96,8 @@ class World:
             t = self.tasks.get(params["id"])
             if t is None:
                 return 404, {"error": {"code": -32004}}
-            return 200, {"result": {"id": params["id"], "status": {"state": t["state"], "message": t["message"]}}}
+            return 200, {"result": {"id": params["id"], "status": {"state": t["state"], "message": t["message"]},
+                                    "metadata": {"hitl": t.get("hitl", {})}}}
         if method == "tasks/cancel":
             self.tasks[params["id"]]["state"] = "canceled"
             return 200, {"result": {}}
@@ -92,6 +106,17 @@ class World:
     def get(self, url: str, timeout: int) -> tuple[int, dict[str, Any]]:
         tasks = [{"id": tid, **t} for tid, t in self.tasks.items() if t["state"] == "working" and t["role"] == "developer"]
         return 200, {"tasks": tasks}
+
+    def last(self, role: str, action: str | None = None) -> dict[str, Any]:
+        for s in reversed(self.sent):
+            if s["role"] == role and (action is None or s["action"] == action):
+                return s
+        raise AssertionError(f"nothing sent to {role} {action}")
+
+    def human(self, role: str, action: str, decision: str, feedback: str = "") -> None:
+        t = self.tasks[self.last(role, action)["id"]]
+        state = {"approve": "completed", "reject": "canceled", "request_changes": "completed"}[decision]
+        t.update(state=state, message="ok", hitl={"decision": decision, "feedback": feedback})
 
     def finish(self, role: str, message: str, state: str = "completed") -> None:
         for s in reversed(self.sent):
@@ -234,8 +259,9 @@ class TicketPipelineTests(unittest.TestCase):
             self.w.add_issue(f"KAN-{n}")
         boards: list[tuple[str, str]] = []
         clock = [10_000.0]
+        # Grooming is the fallback when epic planning (which creates tickets itself) is off.
         p = self.pipeline(wip_limit=6, dev_slots=2, min_ready=2, board_fn=lambda c, m: boards.append((c, m)),
-                          clock=lambda: clock[0])
+                          clock=lambda: clock[0], planning=False)
         p.tick()
         self.assertEqual([s["role"] for s in self.w.sent], ["developer", "developer"])  # 2 dev slots
         # KAN-60 reaches review: its slot frees up, so the next ticket starts while QA/security work.
@@ -261,6 +287,77 @@ class TicketPipelineTests(unittest.TestCase):
         groom = [t for t in self.w.tasks.values() if t["role"] == "pm-orchestrator"]
         self.assertEqual(len(groom), 1)
         self.assertIn("Backlog grooming", groom[0]["summary"])
+
+    def test_epic_flow_prd_adr_breakdown_build_acceptance(self) -> None:
+        self.w.add_epic("KAN-5")
+        p = self.pipeline()
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "prd")  # type: ignore[union-attr]
+        self.assertEqual(self.w.last("product-manager")["action"], "write_prd")
+
+        self.w.finish("product-manager", "Done.\nPAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/123/PRD")
+        p.tick()
+        ini = self.store.get_initiative("KAN-5")
+        assert ini is not None
+        self.assertEqual((ini.stage, ini.prd_url), ("prd_review", "https://x.atlassian.net/wiki/spaces/F/pages/123/PRD"))
+        self.assertEqual(self.w.last("ceo")["action"], "approve_prd")  # human gate card
+        self.assertIn(("KAN-5", f"PRD: {ini.prd_url}"), self.w.comments)
+
+        p.tick()  # waiting for the human: nothing changes
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "prd_review")  # type: ignore[union-attr]
+        self.w.human("ceo", "approve_prd", "approve")
+        p.tick()
+        self.assertEqual(self.w.last("cto")["action"], "write_adr")
+        self.w.finish("cto", "PAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/456/ADR")
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "adr_review")  # type: ignore[union-attr]
+        self.assertEqual(self.w.last("security")["action"], "threat_model_adr")
+        self.assertEqual(self.w.last("cto")["action"], "approve_adr")
+
+        self.w.finish("security", "No blockers.\nVERDICT: APPROVE")
+        p.tick()  # security done, human approval still pending
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "adr_review")  # type: ignore[union-attr]
+        self.w.human("cto", "approve_adr", "approve")
+        p.tick()
+        self.assertEqual(self.w.last("pm-orchestrator")["action"], "breakdown_epic")
+
+        self.w.add_issue("KAN-70", parent="KAN-5")  # the PM creates a ticket
+        self.w.finish("pm-orchestrator", "Created KAN-70")
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "building")  # type: ignore[union-attr]
+        self.assertEqual(self.w.issues["KAN-5"]["status"]["name"], "In Progress")
+        p.tick()  # the ticket pipeline picks KAN-70 up
+        self.assertEqual(self.w.last("developer")["action"], "implement_task")
+        self.assertIn("KAN-70", self.w.last("developer")["prompt"])
+
+        self.w.issues["KAN-70"]["status"]["name"] = "Done"
+        p.tick()
+        self.assertEqual(self.w.last("product-manager")["action"], "accept_epic")
+        self.w.finish("product-manager", "Release note posted.\nVERDICT: APPROVE")
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "done")  # type: ignore[union-attr]
+        self.assertEqual(self.w.issues["KAN-5"]["status"]["name"], "Done")
+        shipped = [e for e in self.w.events if e.get("event") == "status" and "shipped" in e["status"]["message"]]
+        self.assertEqual(shipped[0]["channel"], "product-and-adr")
+
+    def test_existing_epic_adopted_at_building_and_rejected_prd_blocks(self) -> None:
+        self.w.add_epic("KAN-6", labels=["prd-622593", "adr-001"])
+        self.w.add_issue("KAN-7", parent="KAN-6")
+        self.w.add_epic("KAN-9")
+        p = self.pipeline()
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-6").stage, "building")  # type: ignore[union-attr]
+        self.w.finish("product-manager", "PAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/9")
+        p.tick()
+        self.w.human("ceo", "approve_prd", "reject", feedback="Not on the roadmap")
+        p.tick()
+        ini = self.store.get_initiative("KAN-9")
+        assert ini is not None
+        self.assertEqual(ini.stage, "blocked")
+        self.assertIn("Not on the roadmap", ini.note)
+        board = p.render_board()
+        self.assertIn("**Epics**", board)
+        self.assertIn("⛔ blocked", board)
 
     def test_failing_checks_send_fixes(self) -> None:
         self.w.add_issue("KAN-50")

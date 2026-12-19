@@ -98,6 +98,8 @@ def build_system_prompt(role: RoleConfig) -> str:
         f"- Jira project: {jira_project} | Confluence space: {confluence_space} | Mattermost channel: #{role.mattermost_channel}\n"
         f"- Allowed MCP servers: {mcps}\n"
         f"- Allowed A2A peers for delegate_a2a: {peers}\n"
+        f"- Tasks from the factory pipeline say 'Do not delegate': do exactly that step and never call "
+        f"delegate_a2a in them; the pipeline hands the result to the next role.\n"
         f"- Human-in-the-Loop gates requiring explicit approval: {gates}\n"
         f"- Transfer context by reference (Jira key, Confluence page ID, Git branch/PR URL, commit SHA) — "
         f"never paste massive logs or raw diffs into A2A messages.\n"

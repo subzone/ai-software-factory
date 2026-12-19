@@ -44,6 +44,9 @@ def _urllib_get(url: str, timeout: int) -> tuple[int, dict[str, Any]]:
         return 504, {}
 
 ACTIVE_STAGES = ("dev", "review", "merge")
+EPIC_STAGES = ("prd", "prd_review", "adr", "adr_review", "breakdown", "building", "acceptance")
+_PAGE_URL_RE = re.compile(r"PAGE_URL:\s*(\S+)|(https://[\w.-]+\.atlassian\.net/wiki/\S+)")
+_PAGE_REF_RE = re.compile(r"(?:pageId=|/pages/|page )(\d{4,})", re.IGNORECASE)
 _VERDICT_RE = re.compile(r"VERDICT:\s*(APPROVE|REQUEST[_ ]CHANGES)", re.IGNORECASE)
 _REPO_RE = re.compile(r"\b(subzone/[A-Za-z0-9_.-]*[A-Za-z0-9_])")
 _TASK_DONE = ("completed", "failed", "canceled", "rejected", "input-required")
@@ -75,6 +78,21 @@ class WorkItem:
     updated_at: str = field(default_factory=_now)
 
 
+@dataclass
+class Initiative:
+    key: str
+    summary: str = ""
+    stage: str = "prd"
+    prd_url: str = ""
+    adr_url: str = ""
+    task_a: str = ""
+    task_b: str = ""
+    rounds: int = 0
+    retries: int = 0
+    note: str = ""
+    updated_at: str = field(default_factory=_now)
+
+
 class PipelineStore:
     COLUMNS = (
         "key", "summary", "repo", "branch", "stage", "pr_number", "pr_url", "dev_task",
@@ -91,7 +109,40 @@ class PipelineStore:
                     pr_number INTEGER, pr_url TEXT, dev_task TEXT, qa_task TEXT, sec_task TEXT,
                     rounds INTEGER, retries INTEGER, note TEXT, updated_at TEXT)"""
             )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS initiatives (
+                    key TEXT PRIMARY KEY, summary TEXT, stage TEXT, prd_url TEXT, adr_url TEXT,
+                    task_a TEXT, task_b TEXT, rounds INTEGER, retries INTEGER, note TEXT, updated_at TEXT)"""
+            )
             self._conn.commit()
+
+    INIT_COLUMNS = ("key", "summary", "stage", "prd_url", "adr_url", "task_a", "task_b",
+                    "rounds", "retries", "note", "updated_at")
+
+    def get_initiative(self, key: str) -> Initiative | None:
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {','.join(self.INIT_COLUMNS)} FROM initiatives WHERE key = ?", (key,)
+            ).fetchone()
+        return Initiative(*row) if row else None
+
+    def save_initiative(self, ini: Initiative) -> Initiative:
+        ini.updated_at = _now()
+        with self._lock:
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO initiatives ({','.join(self.INIT_COLUMNS)}) "
+                f"VALUES ({','.join('?' * len(self.INIT_COLUMNS))})",
+                [getattr(ini, c) for c in self.INIT_COLUMNS],
+            )
+            self._conn.commit()
+        return ini
+
+    def list_initiatives(self) -> list[Initiative]:
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {','.join(self.INIT_COLUMNS)} FROM initiatives ORDER BY key"
+            ).fetchall()
+        return [Initiative(*r) for r in rows]
 
     def get(self, key: str) -> WorkItem | None:
         with self._lock:
@@ -151,7 +202,15 @@ class TicketPipeline:
         board_channel: str = "factory-board",
         role_names: dict[str, str] | None = None,
         clock: Callable[[], float] = time.time,
+        planning: bool = True,
+        human_planning_approval: bool = True,
+        planning_channel: str = "product-and-adr",
+        confluence_space: str = "FACTORY",
     ) -> None:
+        self.planning = planning
+        self.human_planning_approval = human_planning_approval
+        self.planning_channel = planning_channel
+        self.confluence_space = confluence_space
         self._get = http_get or _urllib_get
         self.dev_slots = max(1, dev_slots)
         self.min_ready = max(0, min_ready)
@@ -199,6 +258,11 @@ class TicketPipeline:
         if not self._tick_lock.acquire(blocking=False):
             return
         try:
+            if self.planning:
+                try:
+                    self._plan()
+                except PipelineError as exc:
+                    print(f"Planning step failed: {exc}", file=sys.stderr)
             self._adopt()
             for item in self.store.list(ACTIVE_STAGES):
                 try:
@@ -245,8 +309,8 @@ class TicketPipeline:
             developing += 1
             started += 1
         self._ready = ready[started:]
-        if len(self._ready) < self.min_ready:
-            self._maybe_groom()
+        if len(self._ready) < self.min_ready and not self.planning:
+            self._maybe_groom()  # with epic planning on, tickets come from the breakdown stage
 
     def _maybe_groom(self) -> None:
         if self._groom_task:
@@ -297,6 +361,312 @@ class TicketPipeline:
         return self.store.save(WorkItem(
             key=key, summary=str(issue.get("summary") or "")[:200], repo=repo, branch=f"feat/{key.lower()}",
         ))
+
+    # ----------------------------------------------------------------- epic planning
+
+    def _epics(self) -> list[dict[str, Any]]:
+        res = self._tool("atlassian", "jira_search", {
+            "jql": f"project = {self.project} AND issuetype = Epic AND status != Done ORDER BY priority DESC, rank ASC",
+            "fields": "summary,status,description,labels", "limit": 25,
+        })
+        issues = res.get("issues", []) if isinstance(res, dict) else []
+        return [i for i in issues if i.get("key") and i["key"] not in self.exclude_keys]
+
+    def _children(self, epic: str) -> list[dict[str, Any]]:
+        res = self._tool("atlassian", "jira_search", {
+            "jql": f"parent = {epic} ORDER BY rank ASC", "fields": "summary,status", "limit": 50,
+        })
+        issues = res.get("issues", []) if isinstance(res, dict) else []
+        return [i for i in issues if i.get("key") not in self.exclude_keys]
+
+    @staticmethod
+    def _status(issue: dict[str, Any]) -> str:
+        st = issue.get("status")
+        return str(st.get("name") if isinstance(st, dict) else st or "")
+
+    def _plan(self) -> None:
+        for epic in self._epics():
+            ini = self.store.get_initiative(epic["key"])
+            if ini is None:
+                ini = self._adopt_epic(epic)
+            if ini.stage in EPIC_STAGES:
+                try:
+                    self._advance_epic(ini, epic)
+                except PipelineError as exc:
+                    ini.note = f"waiting: {exc}"[:500]
+                    self.store.save_initiative(ini)
+
+    def _adopt_epic(self, epic: dict[str, Any]) -> Initiative:
+        text = f"{epic.get('description') or ''} {' '.join(epic.get('labels') or [])}"
+        labels = [str(x).lower() for x in epic.get("labels") or []]
+        has_prd = any(x.startswith("prd") for x in labels) or "prd" in text.lower()
+        has_adr = any(x.startswith("adr") for x in labels) or "adr-" in text.lower()
+        children = self._children(epic["key"])
+        if children:
+            stage = "building"
+        elif has_prd and has_adr:
+            stage = "breakdown"
+        elif has_prd:
+            stage = "adr"
+        else:
+            stage = "prd"
+        ini = self.store.save_initiative(Initiative(
+            key=epic["key"], summary=str(epic.get("summary") or "")[:200], stage=stage,
+            prd_url="existing" if has_prd else "", adr_url="existing" if has_adr else "",
+        ))
+        self._epic_notify(ini, f"tracking epic **{ini.key}** from stage `{stage}`")
+        return ini
+
+    def _advance_epic(self, ini: Initiative, epic: dict[str, Any]) -> None:
+        stage = ini.stage
+        if stage == "prd":
+            if not ini.task_a:
+                return self._epic_dispatch(ini, "product-manager", "write_prd", self._prd_prompt(ini, epic))
+            state, message, _ = self._task_full("product-manager", ini.task_a)
+            if self._running(state):
+                return
+            url = self._page_url(message)
+            if state != "completed" or not url:
+                return self._epic_retry(ini, epic, "product-manager", "write_prd", self._prd_prompt(ini, epic),
+                                        f"PRD step ended `{state}` without PAGE_URL")
+            ini.prd_url = url
+            self._jira_comment(ini.key, f"PRD: {url}")
+            self._epic_next(ini, "prd_review", f"PRD ready: {url}")
+            return self._start_prd_review(ini)
+
+        if stage == "prd_review":
+            verdict, feedback = self._review_outcome("ceo", ini.task_a)
+            if verdict == "pending":
+                return
+            if verdict == "APPROVE":
+                self._epic_next(ini, "adr", "PRD approved")
+                return self._epic_dispatch(ini, "cto", "write_adr", self._adr_prompt(ini))
+            if verdict == "REJECTED":
+                return self._epic_block(ini, f"PRD rejected: {feedback[:300]}")
+            return self._revise(ini, "prd", "product-manager", "write_prd",
+                                self._prd_prompt(ini, epic, feedback=feedback), "PRD changes requested")
+
+        if stage == "adr":
+            state, message, _ = self._task_full("cto", ini.task_a)
+            if self._running(state):
+                return
+            url = self._page_url(message)
+            if state != "completed" or not url:
+                return self._epic_retry(ini, epic, "cto", "write_adr", self._adr_prompt(ini),
+                                        f"ADR step ended `{state}` without PAGE_URL")
+            ini.adr_url = url
+            self._jira_comment(ini.key, f"ADR: {url}")
+            self._epic_next(ini, "adr_review", f"ADR ready: {url}")
+            return self._start_adr_review(ini)
+
+        if stage == "adr_review":
+            outcomes = [self._review_outcome("security", ini.task_a)]
+            if ini.task_b:
+                outcomes.append(self._review_outcome("cto", ini.task_b))
+            if any(v == "pending" for v, _ in outcomes):
+                return
+            if any(v == "REJECTED" for v, _ in outcomes):
+                return self._epic_block(ini, "ADR rejected: " + " ".join(f for _, f in outcomes)[:300])
+            if all(v == "APPROVE" for v, _ in outcomes):
+                self._epic_next(ini, "breakdown", "ADR approved (threat model passed)")
+                return self._epic_dispatch(ini, "pm-orchestrator", "breakdown_epic", self._breakdown_prompt(ini))
+            feedback = "\n\n".join(f for v, f in outcomes if v != "APPROVE")
+            return self._revise(ini, "adr", "cto", "write_adr", self._adr_prompt(ini, feedback=feedback),
+                                "ADR changes requested")
+
+        if stage == "breakdown":
+            if not ini.task_a:
+                return self._epic_dispatch(ini, "pm-orchestrator", "breakdown_epic", self._breakdown_prompt(ini))
+            state, message, _ = self._task_full("pm-orchestrator", ini.task_a)
+            if self._running(state):
+                return
+            children = self._children(ini.key)
+            if not children:
+                return self._epic_retry(ini, epic, "pm-orchestrator", "breakdown_epic", self._breakdown_prompt(ini),
+                                        f"breakdown ended `{state}` without tickets")
+            self._transition(ini.key, "In Progress")
+            self._epic_next(ini, "building", f"{len(children)} tickets created: "
+                            + ", ".join(c["key"] for c in children[:8]))
+            return
+
+        if stage == "building":
+            children = self._children(ini.key)
+            if children and all(self._status(c).lower() == "done" for c in children):
+                self._epic_next(ini, "acceptance", f"all {len(children)} tickets done → acceptance check")
+                return self._epic_dispatch(ini, "product-manager", "accept_epic", self._acceptance_prompt(ini, children))
+            return
+
+        if stage == "acceptance":
+            verdict, feedback = self._review_outcome("product-manager", ini.task_a)
+            if verdict == "pending":
+                return
+            if verdict == "APPROVE":
+                ini.stage = "done"
+                self.store.save_initiative(ini)
+                self._transition(ini.key, "Done")
+                self._jira_comment(ini.key, "Accepted against the PRD and closed by the AI factory pipeline.")
+                self._epic_notify(ini, f"epic **{ini.key}** {ini.summary} shipped and accepted", state="completed")
+                return
+            if ini.rounds >= self.max_rounds:
+                return self._epic_block(ini, f"acceptance still failing after {ini.rounds} rounds: {feedback[:300]}")
+            ini.rounds += 1
+            ini.stage, ini.task_a = "building", ""
+            self.store.save_initiative(ini)
+            self._epic_notify(ini, f"acceptance found gaps → follow-up tickets (round {ini.rounds}): {feedback[:200]}")
+            return
+
+    # --- planning helpers
+
+    @staticmethod
+    def _running(state: str | None) -> bool:
+        return state is not None and state not in _TASK_DONE
+
+    @staticmethod
+    def _page_url(message: str) -> str:
+        m = _PAGE_URL_RE.search(message or "")
+        return (m.group(1) or m.group(2)).rstrip(").,") if m else ""
+
+    def _review_outcome(self, role: str, task_id: str) -> tuple[str, str]:
+        """APPROVE / REQUEST_CHANGES / REJECTED / pending. A human gate decision wins over the agent."""
+        state, message, hitl = self._task_full(role, task_id)
+        decision = str(hitl.get("decision") or "")
+        if state in ("canceled", "rejected") and decision == "reject":
+            return "REJECTED", str(hitl.get("feedback") or message)
+        if self._running(state) or state == "input-required":
+            return "pending", ""
+        if decision == "approve":
+            return "APPROVE", message
+        if decision == "request_changes":
+            return "REQUEST_CHANGES", str(hitl.get("feedback") or message)
+        verdict = _VERDICT_RE.search(message or "")
+        if state == "completed" and verdict:
+            return verdict.group(1).upper().replace(" ", "_"), message[-2000:]
+        return "REQUEST_CHANGES", f"(review ended `{state}` without a verdict) {message[-500:]}"
+
+    def _start_prd_review(self, ini: Initiative) -> None:
+        action = "approve_prd" if self.human_planning_approval else "review_prd"
+        self._epic_dispatch(ini, "ceo", action, (
+            f"Review the PRD {ini.prd_url} for epic {ini.key}: {ini.summary}. Check it fits the roadmap, the MVP "
+            f"scope is small and the acceptance criteria are testable. Do not delegate. End with exactly one "
+            f"line: 'VERDICT: APPROVE' or 'VERDICT: REQUEST_CHANGES' followed by the required changes."
+        ))
+
+    def _start_adr_review(self, ini: Initiative) -> None:
+        ini.task_a = self._send_epic("security", "threat_model_adr", ini, (
+            f"Threat-model the ADR {ini.adr_url} (PRD {ini.prd_url}) for epic {ini.key}: {ini.summary}. Check "
+            f"authn/authz, secrets handling, data exposure and dependencies. Post findings as a comment on the "
+            f"Confluence page or on {ini.key}. Do not delegate. End with exactly one line: 'VERDICT: APPROVE' or "
+            f"'VERDICT: REQUEST_CHANGES' followed by the required changes."
+        ))
+        ini.task_b = ""
+        if self.human_planning_approval:
+            ini.task_b = self._send_epic("cto", "approve_adr", ini, (
+                f"Human approval of ADR {ini.adr_url} for epic {ini.key}: {ini.summary}. After approval, confirm "
+                f"the ADR is final in one sentence and end with 'VERDICT: APPROVE'."
+            ))
+        self.store.save_initiative(ini)
+
+    def _prd_prompt(self, ini: Initiative, epic: dict[str, Any], feedback: str = "") -> str:
+        revise = f"Revise the existing PRD {ini.prd_url} with this feedback:\n{feedback[:2500]}\n\n" if feedback else ""
+        return (
+            f"{revise}Write the PRD for Jira epic {ini.key}: {ini.summary}\n\n{str(epic.get('description') or '')[:2000]}\n\n"
+            f"Publish it in Confluence space {self.confluence_space} under 'Product Requirements (PRDs)': problem, "
+            f"target users, MVP scope, non-goals, testable acceptance criteria and the target GitHub repository "
+            f"(subzone/<repo>, new or existing). Do not delegate: the pipeline routes approval and architecture. "
+            f"End your final answer with the line 'PAGE_URL: <url of the PRD page>'."
+        )
+
+    def _adr_prompt(self, ini: Initiative, feedback: str = "") -> str:
+        revise = f"Revise the existing ADR {ini.adr_url} with this feedback:\n{feedback[:2500]}\n\n" if feedback else ""
+        return (
+            f"{revise}Write the ADR for epic {ini.key}: {ini.summary}, based on the PRD {ini.prd_url}. Publish it in "
+            f"Confluence space {self.confluence_space} under 'Architecture Decisions (ADRs)': architecture, tech "
+            f"stack, data model, API contracts, repository layout and trade-offs. Do not delegate: the pipeline "
+            f"routes the threat model, approval and ticket breakdown. End your final answer with the line "
+            f"'PAGE_URL: <url of the ADR page>'."
+        )
+
+    def _breakdown_prompt(self, ini: Initiative) -> str:
+        return (
+            f"Break epic {ini.key}: {ini.summary} into 3-6 right-sized Jira tasks in project {self.project}, using "
+            f"the PRD {ini.prd_url} and ADR {ini.adr_url}. Each task: issue type Task, parent {ini.key}, status To Do, "
+            f"testable acceptance criteria, and the target repository written as subzone/<repo> in the description. "
+            f"Order them by dependency using priority (foundations first). Check existing children of {ini.key} and "
+            f"never duplicate them. Do NOT dispatch developers or move tickets: the pipeline does that. "
+            f"Finish with the list of keys you created."
+        )
+
+    def _acceptance_prompt(self, ini: Initiative, children: list[dict[str, Any]]) -> str:
+        keys = ", ".join(c["key"] for c in children)
+        return (
+            f"Acceptance check for epic {ini.key}: {ini.summary}. All tickets are done ({keys}). Compare what was "
+            f"delivered (merged PRs linked on the tickets) with the acceptance criteria in the PRD {ini.prd_url}. "
+            f"If something is missing, create follow-up To Do tasks under {ini.key} (with acceptance criteria and "
+            f"subzone/<repo>) and answer 'VERDICT: REQUEST_CHANGES' with the gaps. If it is complete, write a short "
+            f"release note as a comment on {ini.key} and answer 'VERDICT: APPROVE'. Do not delegate."
+        )
+
+    def _epic_dispatch(self, ini: Initiative, role: str, action: str, prompt: str) -> None:
+        ini.task_a, ini.task_b = self._send_epic(role, action, ini, prompt), ""
+        self.store.save_initiative(ini)
+        self._epic_notify(ini, f"`{ini.stage}` → **{self.role_names.get(role, role)}** `{action}`")
+
+    def _send_epic(self, role: str, action: str, ini: Initiative, prompt: str) -> str:
+        status, resp = self._a2a(self._a2a_url(role), {
+            "jsonrpc": "2.0", "id": f"pipeline-{ini.key}-{role}", "method": "message/send",
+            "params": {"contextId": f"jira-{ini.key}", "action": action, "prompt": prompt,
+                       "fromRole": "pipeline", "async": True,
+                       "artifacts": [{"type": "epic", "jira_key": ini.key, "prd": ini.prd_url, "adr": ini.adr_url}]},
+        }, 30)
+        result = resp.get("result") or {}
+        if status >= 400 or not result.get("id"):
+            raise PipelineError(f"dispatch to {role} failed ({status}): {str(resp)[:200]}")
+        return str(result["id"])
+
+    def _epic_retry(self, ini: Initiative, epic: dict[str, Any], role: str, action: str, prompt: str, why: str) -> None:
+        if ini.retries >= 1:
+            return self._epic_block(ini, why)
+        ini.retries += 1
+        self._epic_dispatch(ini, role, action, f"{prompt}\n\nThe previous attempt failed: {why}.")
+
+    def _revise(self, ini: Initiative, stage: str, role: str, action: str, prompt: str, why: str) -> None:
+        if ini.rounds >= self.max_rounds:
+            return self._epic_block(ini, f"{why} after {ini.rounds} revisions")
+        ini.rounds += 1
+        ini.stage, ini.retries = stage, 0
+        self._epic_dispatch(ini, role, action, prompt)
+        self._epic_notify(ini, f"{why} → revision {ini.rounds}/{self.max_rounds}")
+
+    def _epic_next(self, ini: Initiative, stage: str, text: str) -> None:
+        ini.stage, ini.retries, ini.task_a, ini.task_b = stage, 0, "", ""
+        if stage in ("adr", "breakdown", "building"):
+            ini.rounds = 0
+        self.store.save_initiative(ini)
+        self._epic_notify(ini, text)
+
+    def _epic_block(self, ini: Initiative, reason: str) -> None:
+        ini.stage, ini.note = "blocked", reason[:500]
+        self.store.save_initiative(ini)
+        self._jira_comment(ini.key, f"AI factory pipeline needs a human: {reason}")
+        self._epic_notify(ini, f"epic needs a human: {reason}", state="failed")
+
+    def _epic_notify(self, ini: Initiative, text: str, state: str | None = None) -> None:
+        self._notify(WorkItem(key=ini.key, summary=ini.summary), text, state=state, channel=self.planning_channel)
+
+    def _task_full(self, role: str, task_id: str) -> tuple[str | None, str, dict[str, Any]]:
+        if not task_id:
+            return None, "no task", {}
+        status, resp = self._a2a(self._a2a_url(role), {
+            "jsonrpc": "2.0", "id": "pipeline-get", "method": "tasks/get", "params": {"id": task_id},
+        }, 15)
+        if status == 404 or (resp.get("error") and status < 500):
+            return None, "task not found", {}
+        if status >= 400:
+            raise PipelineError(f"{role} runtime unreachable ({status})")
+        result = resp.get("result") or {}
+        st = result.get("status") or {}
+        hitl = (result.get("metadata") or {}).get("hitl") or {}
+        return str(st.get("state") or ""), str(st.get("message") or ""), hitl
 
     # ----------------------------------------------------------------- stages
 
@@ -600,10 +970,10 @@ class TicketPipeline:
 
     # ----------------------------------------------------------------- chat
 
-    def _notify(self, item: WorkItem, text: str, state: str | None = None) -> None:
+    def _notify(self, item: WorkItem, text: str, state: str | None = None, channel: str | None = None) -> None:
         if self.notifier is None:
             return
-        base = {"id": f"pipeline-{item.key}", "contextId": f"jira-{item.key}", "channel": self.channel,
+        base = {"id": f"pipeline-{item.key}", "contextId": f"jira-{item.key}", "channel": channel or self.channel,
                 "display_name": "Factory Pipeline", "metadata": {"role": "pm-orchestrator", "hitl": {}}}
         if state is None:
             self.notifier({**base, "event": "progress", "progress": text})
@@ -694,12 +1064,27 @@ class TicketPipeline:
         up_next = ", ".join(t["key"] for t in self._ready[:5])
         if not up_next:
             up_next = "none (PM is grooming the backlog)" if self._groom_task else "none"
+        inits = [i for i in self.store.list_initiatives() if i.stage != "done"]
+        if inits:
+            labels = {"prd": "📝 PRD (Product Manager)", "prd_review": "✋ PRD approval",
+                      "adr": "🏗️ ADR (CTO)", "adr_review": "✋ ADR approval + threat model (Security)",
+                      "breakdown": "🧩 tickets (PM Orchestrator)", "building": "🛠️ building",
+                      "acceptance": "🔎 acceptance (Product Manager)", "blocked": "⛔ blocked"}
+            lines += ["", "**Epics**", "", "| Epic | Stage | Docs |", "|---|---|---|"]
+            for i in inits:
+                docs = " · ".join(f"[{n}]({u})" for n, u in (("PRD", i.prd_url), ("ADR", i.adr_url))
+                                  if u.startswith("http"))
+                note = f" — {i.note[:80]}" if i.stage == "blocked" else ""
+                lines.append(f"| **{i.key}** {i.summary[:50]} | {labels.get(i.stage, i.stage)}{note} | {docs} |")
         lines += ["", f"**Up next:** {up_next}"]
         if blocked:
             lines.append("**Blocked (needs you):** " + "; ".join(f"**{w.key}**: {w.note[:120]}" for w in blocked))
         if done:
             lines.append("**Recently merged:** " + ", ".join(
                 f"[{w.key} #{w.pr_number}]({w.pr_url})" if w.pr_url else w.key for w in done))
+        lines += ["", "_Flow: Epic → PRD (Product Manager) → your approval → ADR (CTO) + threat model (Security) → "
+                      "your approval → tickets (PM Orchestrator) → Developer → QA + Security review → auto-merge → "
+                      "acceptance (Product Manager) → Epic done_"]
         return "\n".join(lines)
 
     def _publish_board(self) -> None:

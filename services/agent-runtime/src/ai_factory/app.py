@@ -445,6 +445,11 @@ def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
         board_fn=post_board,
         board_channel=os.environ.get("FACTORY_BOARD_CHANNEL", "factory-board"),
         role_names=role_names,
+        planning=os.environ.get("FACTORY_PLANNING_ENABLED", "true").strip().lower() in {"1", "true", "yes"},
+        human_planning_approval=os.environ.get("FACTORY_PLANNING_HUMAN_APPROVAL", "true").strip().lower()
+        in {"1", "true", "yes"},
+        planning_channel=os.environ.get("FACTORY_PLANNING_CHANNEL", "product-and-adr"),
+        confluence_space=os.environ.get("FACTORY_CONFLUENCE_SPACE", "FACTORY"),
     )
 
 

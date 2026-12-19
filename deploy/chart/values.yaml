@@ -58,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.16"
+    tag: "0.4.18"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -216,10 +216,16 @@ pipeline:
   # Up to wipLimit tickets in flight; devSlots of them in development at once.
   # Reviews do not take a developer slot, so new tickets start while others are reviewed.
   wipLimit: 6
-  devSlots: 3
+  devSlots: 5
   # Ask the PM to groom the backlog when fewer tickets than this are ready (at most every 30 min).
   minReady: 2
   boardChannel: factory-board
+  # Epic flow: PRD -> approval -> ADR + threat model -> approval -> tickets -> build -> acceptance.
+  planning:
+    enabled: true
+    # true: PRD and ADR approval are cards for you in Mattermost; false: CEO and Security agents decide.
+    humanApproval: true
+    channel: product-and-adr
   maxFixRounds: 2
   intervalSeconds: 20
   channel: engineering
@@ -240,7 +246,8 @@ maintenance:
   finopsBudgetThresholdUsd: "25.0"
 
 heartbeat:
-  enabled: true
+  # Replaced by the pipeline (epic planning + ticket flow); turning it back on would create duplicate tickets.
+  enabled: false
   schedule: "*/15 * * * *"
   wipLimit: 2
 
