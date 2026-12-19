@@ -74,6 +74,10 @@ spec:
               value: "http://mcp-security.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpSecurity.port }}/mcp"
             - name: MCP_MEMORY_URL
               value: "http://mcp-memory.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpMemory.port }}/mcp"
+            {{- if $root.Values.mcpWeb.enabled }}
+            - name: MCP_WEB_URL
+              value: "http://mcp-web.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpWeb.port }}/mcp"
+            {{- end }}
             - name: FACTORY_MAX_CONTEXT_TASKS
               value: {{ $root.Values.circuitBreaker.maxContextTasks | quote }}
             - name: FACTORY_DB_PATH
@@ -106,6 +110,8 @@ spec:
               value: {{ .planning.humanApproval | quote }}
             - name: FACTORY_PLANNING_CHANNEL
               value: {{ .planning.channel | quote }}
+            - name: FACTORY_RESEARCH_ENABLED
+              value: {{ .planning.research | default false | quote }}
             - name: FACTORY_CONFLUENCE_SPACE
               value: {{ $root.Values.atlassian.confluenceSpaceKey | default "FACTORY" | quote }}
             - name: FACTORY_CONFLUENCE_URL
@@ -287,6 +293,10 @@ spec:
               value: "http://mcp-security.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpSecurity.port }}/mcp"
             - name: MCP_MEMORY_URL
               value: "http://mcp-memory.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpMemory.port }}/mcp"
+            {{- if $root.Values.mcpWeb.enabled }}
+            - name: MCP_WEB_URL
+              value: "http://mcp-web.{{ $root.Values.namespace }}.svc.cluster.local:{{ $root.Values.mcpWeb.port }}/mcp"
+            {{- end }}
             - name: FACTORY_MAX_CONTEXT_TASKS
               value: {{ $root.Values.circuitBreaker.maxContextTasks | quote }}
             - name: JIRA_PROJECT_KEY

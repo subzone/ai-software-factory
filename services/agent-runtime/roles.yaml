@@ -64,6 +64,23 @@ roles:
       - architecture-design
       - adr-authoring
       - pr-review
+  research-analyst:
+    display_name: Research Analyst Agent
+    department: exec-product
+    model_tier: tier-architect
+    mattermost_channel: product-and-adr
+    max_turns: 20
+    allowed_mcps:
+      - web
+      - atlassian
+      - memory
+    hitl_gates: []
+    a2a_peers:
+      - product-manager
+      - ceo
+    skills:
+      - market-research
+      - competitive-analysis
   product-manager:
     display_name: Product Manager Agent
     department: exec-product

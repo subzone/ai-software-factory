@@ -60,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.20"
+    tag: "0.4.21"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -89,6 +89,7 @@ agentRuntime:
         - ceo
         - cfo
         - cto
+        - research-analyst
         - product-manager
         - pm-orchestrator
     engineering:
@@ -123,7 +124,7 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.4.16"
+    tag: "0.4.21"
     pullPolicy: IfNotPresent
   port: 8090
   teamName: my-it-crew
@@ -208,6 +209,38 @@ mcpMemory:
       cpu: 250m
       memory: 256Mi
 
+# Web search + page fetch for the Research Analyst. Search: Brave when BRAVE_API_KEY is in the
+# factory secret, else the in-cluster SearXNG below (no key), DuckDuckGo as a last resort.
+mcpWeb:
+  enabled: true
+  image:
+    repository: ghcr.io/subzone/ai-software-factory-mcp-web
+    tag: "0.4.21"
+    pullPolicy: IfNotPresent
+  port: 9500
+  timeoutSeconds: 20
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+  searxng:
+    enabled: true
+    image:
+      repository: docker.io/searxng/searxng
+      tag: "2026.12.18-d370bd309"
+    port: 8080
+    requestTimeout: 6.0
+    resources:
+      requests:
+        cpu: 50m
+        memory: 192Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
 # Ticket pipeline: Jira To Do -> developer -> PR -> QA + security review -> merge -> Done.
 # Runs inside one runtime (the one hosting pm-orchestrator).
 pipeline:
@@ -225,6 +258,8 @@ pipeline:
   # Epic flow: PRD -> approval -> ADR + threat model -> approval -> tickets -> build -> acceptance.
   planning:
     enabled: true
+    # New epics start with web research by the Research Analyst (published to Confluence) before the PRD.
+    research: true
     # true: PRD and ADR approval are cards for you in Mattermost; false: CEO and Security agents decide.
     humanApproval: true
     channel: product-and-adr
@@ -329,6 +364,23 @@ roles:
       - architecture-design
       - adr-authoring
       - pr-review
+  research-analyst:
+    display_name: Research Analyst Agent
+    department: exec-product
+    model_tier: tier-architect
+    mattermost_channel: product-and-adr
+    max_turns: 20
+    allowed_mcps:
+      - web
+      - atlassian
+      - memory
+    hitl_gates: []
+    a2a_peers:
+      - product-manager
+      - ceo
+    skills:
+      - market-research
+      - competitive-analysis
   product-manager:
     display_name: Product Manager Agent
     department: exec-product

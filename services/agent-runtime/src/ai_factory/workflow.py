@@ -44,7 +44,7 @@ def _urllib_get(url: str, timeout: int) -> tuple[int, dict[str, Any]]:
         return 504, {}
 
 ACTIVE_STAGES = ("dev", "review", "merge")
-EPIC_STAGES = ("prd", "prd_review", "adr", "adr_review", "breakdown", "building", "docs", "acceptance")
+EPIC_STAGES = ("research", "prd", "prd_review", "adr", "adr_review", "breakdown", "building", "docs", "acceptance")
 _PAGE_URL_RE = re.compile(r"PAGE_URL\W*(https?://[^\s*`)>\]]+)")
 _WIKI_URL_RE = re.compile(r"https://[\w.-]+\.atlassian\.net/wiki/[^\s*`)>\]]+")
 _PAGE_ID_RE = re.compile(r"(?:page[ _-]?id|pageId=|/pages/)\W*(\d{4,})", re.IGNORECASE)
@@ -111,6 +111,7 @@ class Initiative:
     updated_at: str = field(default_factory=_now)
     docs_url: str = ""
     release_url: str = ""
+    research_url: str = ""
 
 
 class PipelineStore:
@@ -139,13 +140,13 @@ class PipelineStore:
                 if col not in wcols:
                     self._conn.execute(f"ALTER TABLE work_items ADD COLUMN {col} TEXT DEFAULT ''")
             cols = {r[1] for r in self._conn.execute("PRAGMA table_info(initiatives)")}
-            for col in ("docs_url", "release_url"):
+            for col in ("docs_url", "release_url", "research_url"):
                 if col not in cols:
                     self._conn.execute(f"ALTER TABLE initiatives ADD COLUMN {col} TEXT DEFAULT ''")
             self._conn.commit()
 
     INIT_COLUMNS = ("key", "summary", "stage", "prd_url", "adr_url", "task_a", "task_b",
-                    "rounds", "retries", "note", "updated_at", "docs_url", "release_url")
+                    "rounds", "retries", "note", "updated_at", "docs_url", "release_url", "research_url")
 
     def get_initiative(self, key: str) -> Initiative | None:
         with self._lock:
@@ -243,8 +244,10 @@ class TicketPipeline:
         planning_channel: str = "product-and-adr",
         confluence_space: str = "FACTORY",
         confluence_url: str = "",
+        research: bool = True,
     ) -> None:
         self.confluence_url = confluence_url.rstrip("/")
+        self.research = research
         self.planning = planning
         self.human_planning_approval = human_planning_approval
         self.planning_channel = planning_channel
@@ -474,6 +477,8 @@ class TicketPipeline:
             stage = "breakdown"
         elif has_prd:
             stage = "adr"
+        elif self._research_on():
+            stage = "research"
         else:
             stage = "prd"
         ini = self.store.save_initiative(Initiative(
@@ -483,8 +488,30 @@ class TicketPipeline:
         self._epic_notify(ini, f"tracking epic **{ini.key}** from stage `{stage}`")
         return ini
 
+    def _research_on(self) -> bool:
+        return self.research and (not self.role_names or "research-analyst" in self.role_names)
+
     def _advance_epic(self, ini: Initiative, epic: dict[str, Any]) -> None:
         stage = ini.stage
+        if stage == "research":
+            if not ini.task_a:
+                return self._epic_dispatch(ini, "research-analyst", "research_epic", self._research_prompt(ini, epic))
+            state, message, _ = self._task_full("research-analyst", ini.task_a)
+            if self._running(state):
+                return
+            url = self._page_url(message)
+            if state != "completed" or not url:
+                if ini.retries < 1:
+                    ini.retries += 1
+                    return self._epic_dispatch(ini, "research-analyst", "research_epic", self._research_prompt(
+                        ini, epic) + f"\n\nThe previous attempt ended `{state}` without PAGE_URL.")
+                # Research informs the PRD but must not stall the epic.
+                self._epic_next(ini, "prd", f"research ended `{state}` without a page → PRD without research")
+            else:
+                ini.research_url = url
+                self._jira_comment(ini.key, f"Product research: {url}")
+                self._epic_next(ini, "prd", f"research published: {url} → PRD")
+            return self._epic_dispatch(ini, "product-manager", "write_prd", self._prd_prompt(ini, epic))
         if stage == "prd":
             if not ini.task_a:
                 return self._epic_dispatch(ini, "product-manager", "write_prd", self._prd_prompt(ini, epic))
@@ -588,7 +615,8 @@ class TicketPipeline:
                 self.store.save_initiative(ini)
                 self._transition(ini.key, "Done")
                 self._jira_comment(ini.key, "Accepted against the PRD and closed by the AI factory pipeline.")
-                docs = " · ".join(f"[{n}]({u})" for n, u in (("PRD", ini.prd_url), ("ADR", ini.adr_url),
+                docs = " · ".join(f"[{n}]({u})" for n, u in (("Research", ini.research_url),
+                                  ("PRD", ini.prd_url), ("ADR", ini.adr_url),
                                   ("Docs", ini.docs_url), ("Release notes", ini.release_url)) if u.startswith("http"))
                 self._epic_notify(ini, f"epic **{ini.key}** {ini.summary} shipped and accepted. {docs}",
                                   state="completed")
@@ -657,10 +685,26 @@ class TicketPipeline:
             ))
         self.store.save_initiative(ini)
 
+    def _research_prompt(self, ini: Initiative, epic: dict[str, Any]) -> str:
+        return (
+            f"Do the product research for Jira epic {ini.key}: {ini.summary}\n\n"
+            f"{str(epic.get('description') or '')[:2000]}\n\n"
+            f"Use web_search (several focused queries) and web_fetch to read the best sources. Cover: the problem "
+            f"and who has it, market size and trends, 3-6 existing competitors or alternatives (what they do, "
+            f"pricing, gaps), data sources and APIs the product could use (with access terms and cost), legal or "
+            f"compliance constraints, risks, and 3-5 concrete recommendations for the MVP scope. Cite every fact "
+            f"with its source URL; mark estimates as estimates. Publish one page in Confluence space "
+            f"{self.confluence_space} under a parent page 'Product Research' (create it if missing), titled "
+            f"'{ini.key}: <topic> - research'. Do not delegate: the pipeline hands it to the Product Manager. "
+            f"End your final answer with the line 'PAGE_URL: <url of the page>'."
+        )
+
     def _prd_prompt(self, ini: Initiative, epic: dict[str, Any], feedback: str = "") -> str:
         revise = f"Revise the existing PRD {ini.prd_url} with this feedback:\n{feedback[:2500]}\n\n" if feedback else ""
+        research = (f"Base it on the product research {ini.research_url} (read it with confluence_get_page) and "
+                    f"link it from the PRD.\n\n" if ini.research_url.startswith("http") else "")
         return (
-            f"{revise}Write the PRD for Jira epic {ini.key}: {ini.summary}\n\n{str(epic.get('description') or '')[:2000]}\n\n"
+            f"{revise}{research}Write the PRD for Jira epic {ini.key}: {ini.summary}\n\n{str(epic.get('description') or '')[:2000]}\n\n"
             f"Publish it in Confluence space {self.confluence_space} under 'Product Requirements (PRDs)': problem, "
             f"target users, MVP scope, non-goals, testable acceptance criteria and the target GitHub repository "
             f"(subzone/<repo>, new or existing). Do not delegate: the pipeline routes approval and architecture. "
@@ -722,7 +766,8 @@ class TicketPipeline:
             "jsonrpc": "2.0", "id": f"pipeline-{ini.key}-{role}", "method": "message/send",
             "params": {"contextId": f"jira-{ini.key}", "action": action, "prompt": prompt,
                        "fromRole": "pipeline", "async": True,
-                       "artifacts": [{"type": "epic", "jira_key": ini.key, "prd": ini.prd_url, "adr": ini.adr_url}]},
+                       "artifacts": [{"type": "epic", "jira_key": ini.key, "research": ini.research_url,
+                                      "prd": ini.prd_url, "adr": ini.adr_url}]},
         }, 30)
         result = resp.get("result") or {}
         if status >= 400 or not result.get("id"):
@@ -1277,15 +1322,15 @@ class TicketPipeline:
             up_next = "none (PM is grooming the backlog)" if self._groom_task else "none"
         inits = [i for i in self.store.list_initiatives() if i.stage != "done"]
         if inits:
-            labels = {"prd": "📝 PRD (Product Manager)", "prd_review": "✋ PRD approval",
+            labels = {"research": "🔎 research (Research Analyst)", "prd": "📝 PRD (Product Manager)", "prd_review": "✋ PRD approval",
                       "adr": "🏗️ ADR (CTO)", "adr_review": "✋ ADR approval + threat model (Security)",
                       "breakdown": "🧩 tickets (PM Orchestrator)", "building": "🛠️ building",
                       "docs": "📚 technical docs (CTO)",
                       "acceptance": "🔎 acceptance (Product Manager)", "blocked": "⛔ blocked"}
             lines += ["", "**Epics**", "", "| Epic | Stage | Docs |", "|---|---|---|"]
             for i in inits:
-                docs = " · ".join(f"[{n}]({u})" for n, u in (("PRD", i.prd_url), ("ADR", i.adr_url),
-                                  ("Docs", i.docs_url)) if u.startswith("http"))
+                docs = " · ".join(f"[{n}]({u})" for n, u in (("Research", i.research_url), ("PRD", i.prd_url),
+                                  ("ADR", i.adr_url), ("Docs", i.docs_url)) if u.startswith("http"))
                 note = f" — {i.note[:80]}" if i.stage == "blocked" else ""
                 lines.append(f"| **{i.key}** {i.summary[:50]} | {labels.get(i.stage, i.stage)}{note} | {docs} |")
         lines += ["", f"**Up next:** {up_next}"]
@@ -1294,7 +1339,7 @@ class TicketPipeline:
         if done:
             lines.append("**Recently merged:** " + ", ".join(
                 f"[{w.key} #{w.pr_number}]({w.pr_url})" if w.pr_url else w.key for w in done))
-        lines += ["", "_Flow: Epic → PRD (Product Manager) → your approval → ADR (CTO) + threat model (Security) → "
+        lines += ["", "_Flow: Epic → research (Research Analyst) → PRD (Product Manager) → your approval → ADR (CTO) + threat model (Security) → "
                       "your approval → tickets (PM Orchestrator) → Developer → QA + Security review → auto-merge → "
                       "technical docs (CTO) → acceptance + release notes (Product Manager) → Epic done_"]
         return "\n".join(lines)

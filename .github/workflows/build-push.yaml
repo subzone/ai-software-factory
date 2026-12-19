@@ -31,6 +31,8 @@ jobs:
             image: ghcr.io/subzone/ai-software-factory-mcp-security
           - service: mcp-memory
             image: ghcr.io/subzone/ai-software-factory-mcp-memory
+          - service: mcp-web
+            image: ghcr.io/subzone/ai-software-factory-mcp-web
     steps:
       - uses: actions/checkout@v4
       - name: Set up Docker Buildx
@@ -49,7 +51,7 @@ jobs:
           tags: |
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
-            type=raw,value=0.4.20,enable={{is_default_branch}}
+            type=raw,value=0.4.21,enable={{is_default_branch}}
       - name: Build and push
         uses: docker/build-push-action@v6
         with:

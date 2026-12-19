@@ -317,8 +317,16 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.add_epic("KAN-5")
         p = self.pipeline()
         p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-5").stage, "research")  # type: ignore[union-attr]
+        self.assertEqual(self.w.last("research-analyst")["action"], "research_epic")
+        self.assertIn("web_search", self.w.last("research-analyst")["prompt"])
+        self.w.finish("research-analyst", "Published.\nPAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/55/Research")
+        p.tick()
         self.assertEqual(self.store.get_initiative("KAN-5").stage, "prd")  # type: ignore[union-attr]
         self.assertEqual(self.w.last("product-manager")["action"], "write_prd")
+        self.assertIn("pages/55/Research", self.w.last("product-manager")["prompt"])
+        self.assertIn(("KAN-5", "Product research: https://x.atlassian.net/wiki/spaces/F/pages/55/Research"),
+                      self.w.comments)
 
         self.w.finish("product-manager", "Done.\nPAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/123/PRD")
         p.tick()
@@ -379,7 +387,7 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.add_epic("KAN-6", labels=["prd-622593", "adr-001"])
         self.w.add_issue("KAN-7", parent="KAN-6")
         self.w.add_epic("KAN-9")
-        p = self.pipeline()
+        p = self.pipeline(research=False)
         p.tick()
         self.assertEqual(self.store.get_initiative("KAN-6").stage, "building")  # type: ignore[union-attr]
         self.w.finish("product-manager", "PAGE_URL: https://x.atlassian.net/wiki/spaces/F/pages/9")
@@ -418,6 +426,18 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.finish("qa", "VERDICT: APPROVE")
         p.tick()
         self.assertEqual(self.w.merged, [1])
+
+    def test_failed_research_does_not_stall_the_epic(self) -> None:
+        self.w.add_epic("KAN-30")
+        p = self.pipeline()
+        p.tick()
+        self.w.finish("research-analyst", "search engines were unavailable")
+        p.tick()  # one retry
+        self.assertEqual(self.w.last("research-analyst")["action"], "research_epic")
+        self.w.finish("research-analyst", "still nothing")
+        p.tick()
+        self.assertEqual(self.store.get_initiative("KAN-30").stage, "prd")  # type: ignore[union-attr]
+        self.assertNotIn("product research", self.w.last("product-manager")["prompt"])
 
     def test_ticket_closed_in_jira_is_dropped_and_agents_stopped(self) -> None:
         self.w.add_issue("KAN-80")

@@ -13,12 +13,13 @@ ROLES_YAML = pathlib.Path(__file__).resolve().parents[1] / "roles.yaml"
 
 
 class AgentRuntimeTests(unittest.TestCase):
-    def test_loads_all_ten_roles(self) -> None:
+    def test_loads_all_roles(self) -> None:
         registry = RoleRegistry.from_yaml(ROLES_YAML)
         expected = {
             "ceo",
             "cfo",
             "cto",
+            "research-analyst",
             "product-manager",
             "pm-orchestrator",
             "developer",
@@ -73,7 +74,7 @@ class AgentRuntimeTests(unittest.TestCase):
         status, health = router.handle("GET", "/healthz")
         self.assertEqual(status, 200)
         self.assertEqual(health["status"], "ok")
-        self.assertEqual(len(health["active_roles"]), 10)
+        self.assertEqual(len(health["active_roles"]), 11)
 
         status, card = router.handle("GET", "/agents/sre/.well-known/agent-card.json")
         self.assertEqual(status, 200)

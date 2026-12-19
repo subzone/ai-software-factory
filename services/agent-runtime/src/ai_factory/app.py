@@ -451,6 +451,7 @@ def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
         planning_channel=os.environ.get("FACTORY_PLANNING_CHANNEL", "product-and-adr"),
         confluence_space=os.environ.get("FACTORY_CONFLUENCE_SPACE", "FACTORY"),
         confluence_url=os.environ.get("FACTORY_CONFLUENCE_URL", ""),
+        research=os.environ.get("FACTORY_RESEARCH_ENABLED", "true").strip().lower() in {"1", "true", "yes"},
     )
 
 

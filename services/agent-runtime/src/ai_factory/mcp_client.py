@@ -159,6 +159,7 @@ def default_mcp_endpoints_from_env() -> dict[str, str]:
         "observability": os.environ.get("MCP_OBSERVABILITY_URL", "").strip(),
         "security": os.environ.get("MCP_SECURITY_URL", "").strip(),
         "memory": os.environ.get("MCP_MEMORY_URL", "").strip(),
+        "web": os.environ.get("MCP_WEB_URL", "").strip(),
     }
     return {k: v for k, v in mapping.items() if v}
 

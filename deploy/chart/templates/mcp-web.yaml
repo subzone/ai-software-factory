@@ -1,0 +1,231 @@
+{{- if .Values.mcpWeb.enabled }}
+{{- $sx := .Values.mcpWeb.searxng }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-web
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mcp-web
+    app.kubernetes.io/component: mcp-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-web
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" . | nindent 8 }}
+        app.kubernetes.io/name: mcp-web
+        app.kubernetes.io/component: mcp-web
+      annotations:
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+    spec:
+      serviceAccountName: ai-factory-mcp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: mcp-web
+          image: "{{ .Values.mcpWeb.image.repository }}:{{ .Values.mcpWeb.image.tag }}"
+          imagePullPolicy: {{ .Values.mcpWeb.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.mcpWeb.port }}
+          env:
+            - name: PORT
+              value: {{ .Values.mcpWeb.port | quote }}
+            - name: WEB_TIMEOUT_SECONDS
+              value: {{ .Values.mcpWeb.timeoutSeconds | default 20 | quote }}
+            {{- if $sx.enabled }}
+            - name: SEARXNG_URL
+              value: "http://searxng.{{ .Values.namespace }}.svc.cluster.local:{{ $sx.port }}"
+            {{- end }}
+            # Optional: add BRAVE_API_KEY to the factory secret to search with Brave instead.
+            - name: BRAVE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecretName }}
+                  key: BRAVE_API_KEY
+                  optional: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.mcpWeb.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-web
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: mcp-web
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: mcp-web
+  ports:
+    - name: http
+      port: {{ .Values.mcpWeb.port }}
+      targetPort: http
+{{- if $sx.enabled }}
+---
+# Self-hosted metasearch (no API key): mcp-web queries it as JSON. Internal only.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: searxng-settings
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: searxng
+data:
+  settings.yml: |
+    use_default_settings: true
+    general:
+      instance_name: "ai-factory-search"
+    server:
+      # The signing key comes from SEARXNG_SECRET, generated when the container starts.
+      limiter: false
+      public_instance: false
+      image_proxy: false
+    search:
+      safe_search: 0
+      formats:
+        - html
+        - json
+    outgoing:
+      request_timeout: {{ $sx.requestTimeout | default 6.0 }}
+      max_request_timeout: 12.0
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: searxng
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: searxng
+    app.kubernetes.io/component: web-search
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: searxng
+  template:
+    metadata:
+      labels:
+        {{- include "ai-factory.labels" . | nindent 8 }}
+        app.kubernetes.io/name: searxng
+        app.kubernetes.io/component: web-search
+      annotations:
+        checksum/settings: {{ $sx | toJson | sha256sum | trunc 16 | quote }}
+        proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+    spec:
+      serviceAccountName: ai-factory-mcp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: searxng
+          image: "{{ $sx.image.repository }}:{{ $sx.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - >-
+              export SEARXNG_SECRET="$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9')" &&
+              exec /usr/local/searxng/entrypoint.sh
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: FORCE_OWNERSHIP
+              value: "false"
+            - name: GRANIAN_HOST
+              value: "0.0.0.0"
+            - name: GRANIAN_BLOCKING_THREADS
+              value: "2"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/searxng
+              readOnly: true
+            - name: cache
+              mountPath: /var/cache/searxng
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml $sx.resources | nindent 12 }}
+      volumes:
+        - name: settings
+          configMap:
+            name: searxng-settings
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: searxng
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    {{- include "ai-factory.labels" . | nindent 4 }}
+    app.kubernetes.io/name: searxng
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: searxng
+  ports:
+    - name: http
+      port: {{ $sx.port }}
+      targetPort: http
+{{- end }}
+{{- end }}
