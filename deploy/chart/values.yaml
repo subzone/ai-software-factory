@@ -58,7 +58,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.10"
+    tag: "0.4.12"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -120,7 +120,7 @@ mattermostBridge:
   enabled: true
   image:
     repository: ghcr.io/subzone/ai-software-factory-mattermost-bridge
-    tag: "0.4.7"
+    tag: "0.4.12"
     pullPolicy: IfNotPresent
   port: 8090
   teamName: my-it-crew

@@ -414,9 +414,13 @@ class SRELoopIntegrationTests(unittest.TestCase):
             self.assertEqual(r2["resolved"], [ctx_id])
             self.assertEqual(llm_calls, calls_before_resolve)
 
-            # All posts share the root post of the #ops-sre incident thread
+            # First post starts the thread; progress and starts reply in it,
+            # outcomes (completed / failed / approval cards) are posted to the channel.
             self.assertNotIn("root_id", mm_posts[0])
-            self.assertTrue(all(p.get("root_id") == "sre-post-1" for p in mm_posts[1:]))
+            outcomes = [p for p in mm_posts[1:] if any(k in p["message"] for k in ("**completed**", "**failed**", "**input-required**"))]
+            self.assertTrue(outcomes)
+            self.assertTrue(all("root_id" not in p for p in outcomes))
+            self.assertTrue(all(p.get("root_id") == "sre-post-1" for p in mm_posts[1:] if p not in outcomes))
             self.assertIn("RESOLVED", mm_posts[-1]["message"])
         finally:
             store.close()

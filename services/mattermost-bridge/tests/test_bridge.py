@@ -54,6 +54,31 @@ class BridgeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.router.threads.close()
 
+    def test_progress_goes_to_thread_and_outcome_to_channel(self) -> None:
+        def event(**kw):
+            base = {"id": "t9", "contextId": "jira-KAN-8", "channel": "engineering",
+                    "display_name": "Developer Agent", "metadata": {"role": "developer"}}
+            base.update(kw)
+            return self.router.handle("POST", "/events/task", json.dumps(base).encode())
+
+        event(event="status", action="implement_task", summary="Implement KAN-8",
+              status={"state": "working", "message": "Executing"})
+        root = self.posts[-1]["payload"]
+        self.assertNotIn("root_id", root)
+        self.assertIn("Implement KAN-8", root["message"])
+
+        event(event="progress", progress="opened a pull request · https://github.com/o/r/pull/3")
+        prog = self.posts[-1]["payload"]
+        self.assertEqual(prog["root_id"], "post-1")
+        self.assertIn("pull/3", prog["message"])
+
+        event(event="status", action="implement_task", summary="Implement KAN-8",
+              status={"state": "completed", "message": "PR #3 opened with dashboard API and tests."})
+        done = self.posts[-1]["payload"]
+        self.assertNotIn("root_id", done)
+        self.assertIn("PR #3 opened", done["message"])
+        self.assertIn("completed", done["message"])
+
     def test_thread_tracking_and_hitl_card_generation(self) -> None:
         status, res1 = self.router.handle(
             "POST",
@@ -94,7 +119,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(res2["root_id"], "post-1")
         p2 = self.posts[1]["payload"]
-        self.assertEqual(p2["root_id"], "post-1")
+        # Approval cards need action, so they go to the channel, not into the thread.
+        self.assertNotIn("root_id", p2)
         attachments = p2["props"]["attachments"]
         self.assertEqual(len(attachments[0]["actions"]), 3)
         self.assertEqual(attachments[0]["actions"][0]["id"], "approve")

@@ -166,19 +166,46 @@ class BridgeRouter:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # Outcomes go to the channel itself; starts and progress stay in the work item's thread.
+    _CHANNEL_STATES = {"completed", "failed", "input-required"}
+    _STATE_ICONS = {
+        "completed": "\u2705",
+        "failed": "\u274c",
+        "input-required": "\u270b",
+        "canceled": "\u23f9\ufe0f",
+        "working": "\u25b6\ufe0f",
+    }
+
     def _handle_task_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         task_id = str(event.get("id") or "")
         context_id = str(event.get("contextId") or task_id)
-        status_obj = event.get("status") or {}
-        state = str(status_obj.get("state") or "working")
-        status_msg = str(status_obj.get("message") or "")
         meta = event.get("metadata") or {}
         role = str(meta.get("role") or "pm-orchestrator")
         display_name = str(event.get("display_name") or role)
         hitl = meta.get("hitl") or {}
         channel = str(event.get("channel") or hitl.get("channel") or "engineering")
-
         root_id = self.threads.get_root_post(context_id)
+
+        if event.get("event") == "progress":
+            text = f"\u2022 **{display_name}** {event.get('progress') or ''}"
+            post = self.mm.post_message(
+                channel_name=channel, message=text, root_id=root_id, role_display_name=display_name
+            )
+            post_id = str(post.get("id") or f"post-{task_id}")
+            stored_root = self.threads.set_root_post_if_absent(context_id, channel, post_id)
+            return HTTPStatus.OK, {"ok": True, "post_id": post_id, "root_id": stored_root}
+
+        status_obj = event.get("status") or {}
+        state = str(status_obj.get("state") or "working")
+        status_msg = str(status_obj.get("message") or "")
+        action = str(event.get("action") or meta.get("action") or "")
+        summary = str(event.get("summary") or "").strip()
+        icon = self._STATE_ICONS.get(state, "")
+        what = f" `{action}`" if action else ""
+        where = f" · `{context_id}`" if context_id and context_id != task_id else ""
+        header = f"{icon} **{display_name}**{what} \u2014 **{state}**{where}".strip()
+        footer = f"\n_task `{task_id}`_"
+
         attachments: list[dict[str, Any]] | None = None
         if state == "input-required" and hitl.get("required"):
             gate = str(hitl.get("gate") or "approval")
@@ -191,14 +218,21 @@ class BridgeRouter:
                 callback_url=self.callback_url,
                 callback_token=self.callback_token,
             )
-            text = f"**[{role}]** `{state}` (task `{task_id}`)"
+            text = header + (f"\n> {summary[:300]}" if summary else "") + footer
+        elif state in self._CHANNEL_STATES:
+            body = status_msg[:3500] + ("\u2026" if len(status_msg) > 3500 else "")
+            text = header + (f"\n> {summary[:200]}" if summary else "") + f"\n\n{body}" + footer
+        elif root_id is None:
+            # First post of a work item: becomes the thread root, so say what the work is.
+            text = header + (f"\n> {summary[:300]}" if summary else f"\n{status_msg}") + footer
         else:
-            text = f"**[{role}]** `{state}` — {status_msg} (task `{task_id}`)"
+            text = f"{header}: {status_msg}{footer}"
 
+        to_channel = state in self._CHANNEL_STATES
         post = self.mm.post_message(
             channel_name=channel,
             message=text,
-            root_id=root_id,
+            root_id=None if to_channel else root_id,
             role_display_name=display_name,
             attachments=attachments,
         )

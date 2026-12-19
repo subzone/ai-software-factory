@@ -307,6 +307,58 @@ class ResilienceTests(unittest.TestCase):
         self.assertNotIn("filesystem", dev.allowed_mcps)
         self.assertIn("push_files", build_system_prompt(dev))
 
+    def test_stale_approval_on_canceled_task_is_refused(self) -> None:
+        ex = self._executor(lambda *a: (200, _llm_reply("should not run")))
+        rec = self.store.create_task(role="developer", action="implement_task", prompt="p",
+                                     state=TaskState.INPUT_REQUIRED, hitl_gate="strategic_pivot")
+        ex.cancel_task(rec.task_id)
+        with self.assertRaises(ValueError):
+            ex.resume_task(rec.task_id, decision="approve", reviewer="someone")
+        self.assertEqual(self.store.get_task(rec.task_id).state, TaskState.CANCELED)  # type: ignore[union-attr]
+
+    def test_cancel_stops_a_running_loop(self) -> None:
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "jira_search", "description": "s"}]}}
+            ex.cancel_task(task_id)  # canceled while the tool runs
+            return 200, {"result": {"ok": True}}
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(lambda *a: (200, _llm_reply(tool_calls=[_tool_call("jira_search", {})])), router)
+        pm = self.registry.get("pm-orchestrator")
+        assert pm is not None
+        rec = self.store.create_task(role="pm-orchestrator", action="plan", prompt="p", state=TaskState.WORKING)
+        task_id = rec.task_id
+        out = ex._run_loop(pm, rec)
+        self.assertEqual(out.state, TaskState.CANCELED)
+        self.assertEqual(out.turns_used, 1)
+
+    def test_notable_tools_emit_progress_with_links(self) -> None:
+        events: list[dict[str, Any]] = []
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "create_pull_request", "description": "pr"}]}}
+            return 200, {"result": {"content": [{"type": "text", "text": json.dumps(
+                {"html_url": "https://github.com/subzone/decision-intelligence/pull/3"})}]}}
+
+        def fake_llm(url, headers, payload, timeout):
+            if not any(m["role"] == "tool" for m in payload["messages"]):
+                return 200, _llm_reply(tool_calls=[_tool_call("create_pull_request", {"title": "KAN-8 dashboard API"})])
+            return 200, _llm_reply("PR opened")
+
+        router = MCPToolRouter(endpoints={"github": "http://mcp-github:80"}, transport=fake_mcp)
+        ex = self._executor(fake_llm, router)
+        ex.bridge_notifier = events.append
+        ex.submit_task("developer", {"prompt": "KAN-8", "contextId": "jira-KAN-8"})
+        progress = [e for e in events if e.get("event") == "progress"]
+        self.assertEqual(len(progress), 1)
+        self.assertIn("opened a pull request", progress[0]["progress"])
+        self.assertIn("title: KAN-8 dashboard API", progress[0]["progress"])
+        self.assertIn("https://github.com/subzone/decision-intelligence/pull/3", progress[0]["progress"])
+        status = [e for e in events if e.get("event") == "status"]
+        self.assertEqual(status[0]["summary"], "KAN-8")
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:

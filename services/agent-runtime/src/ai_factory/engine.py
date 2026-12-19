@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -31,6 +32,43 @@ RESUME_NOTE = (
     "in Jira/GitHub/Confluence before acting and do not repeat side effects that already "
     "happened (issues, branches, PRs, pages, handoffs)."
 )
+
+
+# Tool calls worth a progress line in the work item's Mattermost thread.
+PROGRESS_TOOLS: dict[str, str] = {
+    "create_pull_request": "opened a pull request",
+    "push_files": "pushed a commit",
+    "create_or_update_file": "committed a file",
+    "create_branch": "created a branch",
+    "create_issue": "created a GitHub issue",
+    "add_issue_comment": "commented on GitHub",
+    "jira_create_issue": "created a Jira issue",
+    "jira_transition_issue": "moved a Jira issue",
+    "jira_add_comment": "commented on Jira",
+    "jira_update_issue": "updated a Jira issue",
+    "confluence_create_page": "created a Confluence page",
+    "confluence_update_page": "updated a Confluence page",
+}
+_LINK_RE = re.compile(
+    r"https://(?:github\.com/[\w.-]+/[\w.-]+/(?:pull|issues|commit)/\w+"
+    r"|[\w.-]+\.atlassian\.net/(?:browse/[A-Z][A-Z0-9]+-\d+|wiki/[^\s\"'\\]+))"
+)
+_DETAIL_ARGS = ("issue_key", "branch", "title", "summary", "message", "transition", "status")
+
+
+def progress_text(tool_name: str, arguments: dict[str, Any], result: Any) -> str:
+    """One readable line for a notable tool call: what happened, key details, link."""
+    parts = [PROGRESS_TOOLS.get(tool_name, tool_name)]
+    for key in _DETAIL_ARGS:
+        value = arguments.get(key)
+        if isinstance(value, (str, int)) and str(value).strip():
+            parts.append(f"{key}: {str(value).strip().splitlines()[0][:120]}")
+    if tool_name == "push_files" and isinstance(arguments.get("files"), list):
+        parts.append(f"{len(arguments['files'])} files")
+    link = _LINK_RE.search(json.dumps(result, default=str))
+    if link:
+        parts.append(link.group(0))
+    return " · ".join(parts)
 
 
 def _utc_now() -> datetime:
@@ -212,6 +250,11 @@ class AgentExecutor:
         normalized = decision.strip().lower()
         if normalized not in {"approve", "request_changes", "reject"}:
             raise ValueError(f"Unsupported HITL decision: {decision}")
+        if record.state != TaskState.INPUT_REQUIRED:
+            # A stale card (task canceled, finished or already resumed) must not restart work.
+            raise ValueError(
+                f"Task '{task_id}' is {record.state.value}, not waiting for a decision; ignored."
+            )
 
         paused_on_turn_limit = record.turns_used >= role.max_turns
         record = self.store.record_hitl_decision(
@@ -401,6 +444,9 @@ class AgentExecutor:
         turns = record.turns_used
 
         while turns < role.max_turns:
+            current = self.store.get_task(record.task_id)
+            if current is not None and current.state == TaskState.CANCELED:
+                return current  # canceled while running: stop without overwriting the state
             turns += 1
             try:
                 response = self.llm_client.chat_completion(
@@ -590,6 +636,9 @@ class AgentExecutor:
                         "state": (res.get("status") or {}).get("state"),
                     }
                 )
+                self._notify_progress(
+                    role, record, f"handed off `{action}` to **{target_role}**: {summary[:240]}"
+                )
                 return {"ok": True, "delegation": self._delegation_brief(res)}
             except A2ADelegationError as exc:
                 return {"ok": False, "error": str(exc)}
@@ -608,6 +657,8 @@ class AgentExecutor:
                     "preview": self._clip(res, self.artifact_preview_chars),
                 }
             )
+            if tool_name in PROGRESS_TOOLS and not (isinstance(res, dict) and res.get("isError")):
+                self._notify_progress(role, record, progress_text(tool_name, arguments, res))
             return {"ok": True, "result": res}
         except (MCPPermissionError, MCPError) as exc:
             error = str(exc)
@@ -693,4 +744,22 @@ class AgentExecutor:
         payload = record.to_a2a_result(role.model_tier, role.mattermost_channel)
         payload["channel"] = role.mattermost_channel
         payload["display_name"] = role.display_name
+        payload["event"] = "status"
+        payload["action"] = record.action
+        payload["summary"] = record.prompt[:300]
         self.bridge_notifier(payload)
+
+    def _notify_progress(self, role: RoleConfig, record: TaskRecord, text: str) -> None:
+        if self.bridge_notifier is None:
+            return
+        self.bridge_notifier(
+            {
+                "event": "progress",
+                "id": record.task_id,
+                "contextId": record.context_id,
+                "channel": role.mattermost_channel,
+                "display_name": role.display_name,
+                "progress": text,
+                "metadata": {"role": role.role},
+            }
+        )
