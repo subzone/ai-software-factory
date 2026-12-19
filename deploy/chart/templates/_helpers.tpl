@@ -82,5 +82,8 @@ emptyDir: {}
 {{- if .enabled }}
 strategy:
   type: Recreate
+  # Explicit null so a client-side apply removes the live RollingUpdate
+  # defaults (API rejects rollingUpdate together with Recreate).
+  rollingUpdate: null
 {{- end }}
 {{- end -}}
