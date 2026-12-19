@@ -73,6 +73,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
         max_retries=_env_int("LLM_MAX_RETRIES", 4),
         backoff_seconds=_env_float("LLM_BACKOFF_SECONDS", 2.0),
         max_backoff_seconds=_env_float("LLM_MAX_BACKOFF_SECONDS", 60.0),
+        max_tokens=_env_int("LLM_MAX_TOKENS", 8192),
     )
     mcp_router = MCPToolRouter(endpoints=default_mcp_endpoints_from_env())
     a2a_client = A2APeerClient(default_base_url=base_url, async_handoff=True)

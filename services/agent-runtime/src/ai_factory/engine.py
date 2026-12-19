@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from .a2a_client import A2ADelegationError, A2APeerClient
-from .llm import LiteLLMClient, LLMError, LLMTransientError
+from .llm import LiteLLMClient, LLMError, LLMTransientError, TRUNCATED_ARGS
 from .mcp_client import MCPError, MCPPermissionError, MCPToolRouter
 from .models import HITLGateType, RoleConfig, TaskState
 from .prompts import build_system_prompt
@@ -544,14 +544,24 @@ class AgentExecutor:
                     self._notify(role, paused)
                     return paused
 
-                tool_output = self._execute_tool(
-                    role=role,
-                    record=record,
-                    tool_name=tc.name,
-                    arguments=tc.arguments,
-                    tool_owners=tool_owners,
-                    artifacts=artifacts,
-                )
+                if TRUNCATED_ARGS in tc.arguments:
+                    # Do not run a tool with garbage: tell the agent what happened.
+                    tool_output = json.dumps({"error": (
+                        f"Your arguments for {tc.name} were cut off before they were complete (output length "
+                        f"limit), so the tool was not called. Send it again with shorter values: keep a page body "
+                        f"under about 1200 words (summarise, use tables and bullet points); you can add more "
+                        f"detail afterwards with a second update call."
+                    )})
+                    artifacts.append({"type": "tool_result", "tool": tc.name, "preview": "arguments truncated"})
+                else:
+                    tool_output = self._execute_tool(
+                        role=role,
+                        record=record,
+                        tool_name=tc.name,
+                        arguments=tc.arguments,
+                        tool_owners=tool_owners,
+                        artifacts=artifacts,
+                    )
                 messages.append(
                     {
                         "role": "tool",

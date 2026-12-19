@@ -60,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.22"
+    tag: "0.4.23"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -70,6 +70,8 @@ agentRuntime:
   env:
     LLM_TIMEOUT_SECONDS: "300"
     LLM_MAX_RETRIES: "1"
+    # Output budget per model call: long Confluence pages are tool arguments and get cut off otherwise.
+    LLM_MAX_TOKENS: "8192"
     # Developer, QA and security share the engineering runtime; tasks mostly wait on the LLM.
     FACTORY_WORKERS: "6"
     FACTORY_TASK_MAX_ATTEMPTS: "5"

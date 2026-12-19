@@ -22,6 +22,8 @@ class LLMTransientError(LLMError):
         self.retry_after = retry_after
 
 
+# Marker for tool arguments that were not valid JSON (usually cut off at the output limit).
+TRUNCATED_ARGS = "__unparsed_arguments__"
 RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
 
 
@@ -84,7 +86,10 @@ class LiteLLMClient:
         max_backoff_seconds: float = 60.0,
         transport: TransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        max_tokens: int = 0,
     ) -> None:
+        # 0 = provider default. NVIDIA NIM defaults are small enough to cut long tool arguments.
+        self.max_tokens = max_tokens
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
@@ -113,6 +118,8 @@ class LiteLLMClient:
             "messages": messages,
             "temperature": 0.2,
         }
+        if self.max_tokens > 0:
+            payload["max_tokens"] = self.max_tokens
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -175,7 +182,7 @@ class LiteLLMClient:
                 try:
                     args = json.loads(raw_args) if raw_args.strip() else {}
                 except json.JSONDecodeError:
-                    args = {"raw": raw_args}
+                    args = {TRUNCATED_ARGS: raw_args[-200:]}
             elif isinstance(raw_args, dict):
                 args = raw_args
             else:

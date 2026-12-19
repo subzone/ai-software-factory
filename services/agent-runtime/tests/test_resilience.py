@@ -411,6 +411,35 @@ class ResilienceTests(unittest.TestCase):
         ex.resume_task(rec.task_id, decision="approve", reviewer="milenko", feedback="publish now")
         self.assertIn("[Guidance from milenko]: publish now", seen[0]["messages"][1]["content"])
 
+    def test_max_tokens_sent_and_truncated_arguments_not_executed(self) -> None:
+        tool_calls: list[dict[str, Any]] = []
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": "confluence_create_page", "description": "create"}]}}
+            tool_calls.append(payload)
+            return 200, {"result": {"ok": True}}
+
+        seen: list[dict[str, Any]] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            seen.append(payload)
+            if len(seen) == 1:  # arguments cut off mid-string
+                bad = {"id": "c1", "type": "function",
+                       "function": {"name": "confluence_create_page", "arguments": '{"title": "R", "content": "# Res'}}
+                return 200, _llm_reply(tool_calls=[bad])
+            return 200, _llm_reply("published")
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(fake_llm, router)
+        ex.llm_client.max_tokens = 8192
+        rec = ex.submit_task("product-manager", {"prompt": "write"})
+        self.assertEqual(seen[0]["max_tokens"], 8192)
+        self.assertEqual(tool_calls, [])  # the tool never saw the broken call
+        tool_msgs = [m for m in seen[1]["messages"] if m["role"] == "tool"]
+        self.assertIn("cut off", tool_msgs[0]["content"])
+        self.assertEqual(self.store.get_task(rec.task_id).state, TaskState.COMPLETED)  # type: ignore[union-attr]
+
     # -------------------------------------------------------------- store + API
 
     def test_store_migrates_pre_retry_schema(self) -> None:
