@@ -60,7 +60,7 @@ mcpAtlassian:
 agentRuntime:
   image:
     repository: ghcr.io/subzone/ai-software-factory
-    tag: "0.4.24"
+    tag: "0.4.25"
     pullPolicy: IfNotPresent
   port: 8080
   # Runtime tuning (see services/agent-runtime/src/ai_factory/app.py).
@@ -277,8 +277,11 @@ pipeline:
   intervalSeconds: 20
   channel: engineering
   excludeKeys: [KAN-1, KAN-2, KAN-3, KAN-4]
+  # Approved PRs merge only on a green CI commit status; none within ciWaitSeconds blocks the ticket.
+  requireCi: true
+  ciWaitSeconds: 900
   autoMerge:
-    # Squash-merge when QA and security both return VERDICT: APPROVE and PR checks pass.
+    # Squash-merge when QA and security both return VERDICT: APPROVE and the CI status is green.
     # Only product repos listed here; never the factory or GitOps repos.
     enabled: true
     repos:

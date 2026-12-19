@@ -245,7 +245,13 @@ class TicketPipeline:
         confluence_space: str = "FACTORY",
         confluence_url: str = "",
         research: bool = True,
+        require_ci: bool = True,
+        ci_wait_seconds: int = 900,
     ) -> None:
+        # No CI result is not a pass: approved PRs wait for a green status, then block if none arrives.
+        self.require_ci = require_ci
+        self.ci_wait_seconds = ci_wait_seconds
+        self._ci_wait: dict[str, float] = {}
         self.confluence_url = confluence_url.rstrip("/")
         self.research = research
         self.planning = planning
@@ -917,7 +923,7 @@ class TicketPipeline:
         for text in items:
             fields: dict[str, Any] = {"labels": ["follow-up"], "priority": {"name": "Low"}}
             if epic:
-                fields["parent"] = {"key": epic}
+                fields["parent"] = epic  # mcp-atlassian wants the key string
             try:
                 res = self._tool("atlassian", "jira_create_issue", {
                     "project_key": self.project, "issue_type": "Task",
@@ -945,23 +951,38 @@ class TicketPipeline:
         if pr.get("state") == "closed":
             self._block(item, f"PR #{item.pr_number} was closed without merging")
             return
-        checks = self._checks(item)
-        if checks == "pending":
-            return
-        if checks == "failure":
-            self._request_fixes(item, "CI checks on the PR are failing; fix them.", reason="CI failing")
-            return
-        # Conflict check: bring the branch up to date with the base branch first.
+        # Conflict check: bring the branch up to date with the base branch first, so CI is judged on
+        # the code that would actually land.
         try:
             self._tool("github", "update_pull_request_branch", {**self._owner_repo(item), "pull_number": item.pr_number})
-            self._notify(item, f"PR #{item.pr_number} updated with latest `{self.base_branch}`; merging on the next check")
-            return  # let GitHub recompute the merge result for the new head
+            self._ci_wait.pop(item.key, None)
+            self._notify(item, f"PR #{item.pr_number} updated with latest `{self.base_branch}`; waiting for CI")
+            return  # CI re-runs on the new head
         except PipelineError as exc:
             text = str(exc).lower()
             if "conflict" in text:
                 self._resolve_conflicts(item, str(exc))
                 return
             # "no new commits" / already up to date: nothing to update, go ahead.
+        checks, detail = self._checks(item)
+        if checks == "missing":
+            first = self._ci_wait.setdefault(item.key, self._clock())
+            if self._clock() - first < self.ci_wait_seconds:
+                return
+            self._ci_wait.pop(item.key, None)
+            self._block(item, f"no CI result on PR #{item.pr_number} after {self.ci_wait_seconds // 60} min: the "
+                              f"repository needs a CI workflow that reports a commit status")
+            return
+        if checks == "pending":
+            return
+        self._ci_wait.pop(item.key, None)
+        if checks == "failure":
+            self._request_fixes(item, (
+                f"CI is failing on PR #{item.pr_number}: {detail}\n"
+                f"Open the CI run, find the failing tests or steps, fix the code (not the tests, unless a test is "
+                f"wrong) and push to {item.branch}. Run the same commands as CI before pushing."
+            ), reason="CI failing")
+            return
         try:
             self._tool("github", "merge_pull_request", {
                 **self._owner_repo(item), "pull_number": item.pr_number, "merge_method": "squash",
@@ -1064,8 +1085,11 @@ class TicketPipeline:
 
     def _dispatch_review(self, item: WorkItem, role: str, retry: bool = False) -> str:
         what = (
-            "Check this ticket's acceptance criteria and run the tests in the sandbox (check them with one "
-            "sandbox_get_status call)."
+            "Check this ticket's acceptance criteria. Test evidence is the CI result on the PR "
+            "(get_pull_request_status, context 'ci/tests'; it may take a few minutes after a push): failing CI is "
+            "BLOCKING, quote the failing tests. You may also run tests in the sandbox (one sandbox_get_status call). "
+            "Never approve on reading alone: if CI is still pending say so in the verdict, and if neither CI nor "
+            "the sandbox could run the tests, answer REQUEST_CHANGES with 'tests not run'."
             if role == "qa"
             else "Review the diff (get_pull_request_files) for secrets, injection, broken authz and unsafe "
             "dependencies introduced by this PR."
@@ -1178,11 +1202,17 @@ class TicketPipeline:
         pr = self._tool("github", "get_pull_request", {**self._owner_repo(item), "pull_number": item.pr_number})
         return pr if isinstance(pr, dict) else {}
 
-    def _checks(self, item: WorkItem) -> str:
+    def _checks(self, item: WorkItem) -> tuple[str, str]:
+        """CI state of the PR head: success, pending, failure or missing (nothing reported)."""
         st = self._tool("github", "get_pull_request_status", {**self._owner_repo(item), "pull_number": item.pr_number})
+        statuses = st.get("statuses") if isinstance(st, dict) else None
         if not isinstance(st, dict) or not st.get("total_count"):
-            return "success"  # repo without status checks: QA's sandbox run is the test gate
-        return str(st.get("state") or "pending")
+            return ("missing" if self.require_ci else "success"), ""
+        failing = [x for x in statuses or [] if str(x.get("state")) in ("failure", "error")]
+        detail = "; ".join(f"{x.get('context')}: {x.get('description') or x.get('state')} ({x.get('target_url') or ''})"
+                           for x in failing)[:800]
+        state = str(st.get("state") or "pending")
+        return ("failure" if state == "error" else state), detail
 
     def _transition(self, key: str, status_name: str) -> None:
         try:

@@ -23,7 +23,8 @@ class World:
         self.merged: list[int] = []
         self.updates: list[int] = []
         self.created: list[dict[str, Any]] = []
-        self.checks: dict[str, Any] = {"state": "pending", "total_count": 0}
+        self.checks: dict[str, Any] = {"state": "success", "total_count": 1,
+                                       "statuses": [{"context": "ci/tests", "state": "success"}]}
         self.branches_with_commits: set[str] = set()
         self.events: list[dict[str, Any]] = []
 
@@ -464,13 +465,37 @@ class TicketPipelineTests(unittest.TestCase):
         self.w.branches_with_commits.add("feat/kan-50")
         self.w.finish("developer", "done")
         p.tick()
-        self.w.checks = {"state": "failure", "total_count": 1}
+        self.w.checks = {"state": "failure", "total_count": 1, "statuses": [
+            {"context": "ci/tests", "state": "failure", "description": "5 tests failed",
+             "target_url": "https://github.com/x/actions/runs/1"}]}
         self.w.finish("qa", "VERDICT: APPROVE")
         self.w.finish("security", "VERDICT: APPROVE")
         p.tick()
         self.assertEqual(self.w.merged, [])
         self.assertEqual(self.w.sent[-1]["action"], "fix_review")
-        self.assertIn("CI checks", self.w.sent[-1]["prompt"])
+        self.assertIn("CI is failing", self.w.sent[-1]["prompt"])
+        self.assertIn("ci/tests: 5 tests failed (https://github.com/x/actions/runs/1)", self.w.sent[-1]["prompt"])
+
+    def test_no_ci_result_waits_then_blocks(self) -> None:
+        clock = [1_000.0]
+        self.w.add_issue("KAN-51")
+        p = self.pipeline(clock=lambda: clock[0], ci_wait_seconds=600)
+        p.tick()
+        self.w.branches_with_commits.add("feat/kan-51")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.w.checks = {"state": "pending", "total_count": 0}  # repo reports no CI status
+        self.w.finish("qa", "VERDICT: APPROVE")
+        self.w.finish("security", "VERDICT: APPROVE")
+        p.tick()
+        self.assertEqual((self.store.get("KAN-51").stage, self.w.merged), ("merge", []))  # type: ignore[union-attr]
+        clock[0] += 601
+        p.tick()
+        item = self.store.get("KAN-51")
+        assert item is not None
+        self.assertEqual(item.stage, "blocked")
+        self.assertIn("no CI result", item.note)
+        self.assertEqual(self.w.merged, [])
 
 
 if __name__ == "__main__":

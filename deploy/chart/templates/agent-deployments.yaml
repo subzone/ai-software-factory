@@ -116,6 +116,10 @@ spec:
               value: {{ .planning.channel | quote }}
             - name: FACTORY_RESEARCH_ENABLED
               value: {{ .planning.research | default false | quote }}
+            - name: FACTORY_REQUIRE_CI
+              value: {{ .requireCi | default false | quote }}
+            - name: FACTORY_CI_WAIT_SECONDS
+              value: {{ .ciWaitSeconds | default 900 | quote }}
             - name: FACTORY_CONFLUENCE_SPACE
               value: {{ $root.Values.atlassian.confluenceSpaceKey | default "FACTORY" | quote }}
             - name: FACTORY_CONFLUENCE_URL

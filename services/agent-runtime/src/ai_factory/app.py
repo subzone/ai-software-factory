@@ -454,6 +454,8 @@ def build_pipeline_from_env(executor: AgentExecutor, base_url: str) -> Any:
         confluence_space=os.environ.get("FACTORY_CONFLUENCE_SPACE", "FACTORY"),
         confluence_url=os.environ.get("FACTORY_CONFLUENCE_URL", ""),
         research=os.environ.get("FACTORY_RESEARCH_ENABLED", "true").strip().lower() in {"1", "true", "yes"},
+        require_ci=os.environ.get("FACTORY_REQUIRE_CI", "true").strip().lower() in {"1", "true", "yes"},
+        ci_wait_seconds=_env_int("FACTORY_CI_WAIT_SECONDS", 900),
     )
 
 
