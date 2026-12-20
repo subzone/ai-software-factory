@@ -531,6 +531,32 @@ class ResilienceTests(unittest.TestCase):
         status, body = FactoryRouter(registry=self.registry, base_url="http://x", executor=ex).handle("GET", "/usage")
         self.assertEqual((status, body["usage"][0]["model"]), (200, "nvidia_nim/qwen/qwen4-35b-a3b"))
 
+    def test_role_tool_allowlist_limits_each_server(self) -> None:
+        from ai_factory.models import RoleConfig
+
+        names = ["get_file_contents", "create_pull_request_review", "create_repository", "fork_repository"]
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            return 200, {"result": {"tools": [{"name": n, "description": n} for n in names]}}
+
+        router = MCPToolRouter(endpoints={"github": "http://gh:9000/mcp"}, transport=fake_mcp)
+        qa = self.registry.get("qa")
+        offered, _ = router.list_tools_for_role(qa)
+        self.assertEqual(sorted(t["function"]["name"] for t in offered),
+                         ["create_pull_request_review", "get_file_contents"])
+        # a role without a list for a server still gets that server's defaults
+        open_role = RoleConfig(role="x", display_name="X", department="d", model_tier="t",
+                               mattermost_channel="c", max_turns=1, allowed_mcps=("github",))
+        self.assertEqual(len(router.list_tools_for_role(open_role)[0]), 4)
+        # tools for a server the role may not use are a config error
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("roles:\n  x:\n    display_name: X\n    department: d\n    model_tier: t\n"
+                    "    mattermost_channel: c\n    allowed_mcps: [atlassian]\n"
+                    "    tools:\n      github: [get_file_contents]\n")
+        with self.assertRaises(ValueError):
+            RoleRegistry.from_yaml(f.name)
+        self.assertNotIn("kubernetes", self.registry.get("cto").allowed_mcps)
+
     def test_rate_gate_paces_model_calls(self) -> None:
         from ai_factory.llm import RateGate
 

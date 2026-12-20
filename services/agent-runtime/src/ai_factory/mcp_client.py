@@ -231,7 +231,8 @@ class MCPToolRouter:
                 name = str(tool.get("name") or "")
                 if not name or name in FORBIDDEN_MCP_TOOLS or name in HIDDEN_TOOLS:
                     continue
-                allowed = ALLOWED_TOOLS.get(server_name)
+                role_tools = getattr(role, "tools", None) or {}
+                allowed = set(role_tools[server_name]) if server_name in role_tools else ALLOWED_TOOLS.get(server_name)
                 if allowed is not None and name not in allowed:
                     continue
                 if name in tool_owners:

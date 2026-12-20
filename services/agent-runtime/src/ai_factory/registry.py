@@ -133,6 +133,10 @@ class RoleRegistry:
             allowed_mcps = tuple(cfg.get("allowed_mcps", []))
             hitl_gates = tuple(cfg.get("hitl_gates", []))
             cls._validate_least_privilege(role_id, allowed_mcps, hitl_gates)
+            tools = {str(srv): tuple(str(t) for t in (names or [])) for srv, names in (cfg.get("tools") or {}).items()}
+            unknown = set(tools) - set(allowed_mcps)
+            if unknown:
+                raise ValueError(f"Role '{role_id}' lists tools for MCP servers it may not use: {sorted(unknown)}")
             parsed[role_id] = RoleConfig(
                 role=role_id,
                 display_name=str(cfg["display_name"]),
@@ -144,6 +148,7 @@ class RoleRegistry:
                 hitl_gates=hitl_gates,
                 a2a_peers=tuple(cfg.get("a2a_peers", [])),
                 skills=tuple(cfg.get("skills", [])),
+                tools=tools,
             )
 
         if selected is not None:

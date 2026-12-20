@@ -19,6 +19,15 @@ roles:
     skills:
       - roadmap-prioritization
       - scope-arbitration
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - confluence_get_page
+        - confluence_search
+        - confluence_add_comment
   cfo:
     display_name: CFO / FinOps Agent
     department: exec-product
@@ -48,7 +57,6 @@ roles:
     allowed_mcps:
       - github
       - atlassian
-      - kubernetes
       - memory
     hitl_gates:
       - adr_approval
@@ -64,6 +72,27 @@ roles:
       - architecture-design
       - adr-authoring
       - pr-review
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      github:
+        - get_file_contents
+        - search_code
+        - list_commits
+        - get_pull_request
+        - list_pull_requests
+        - search_repositories
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - confluence_get_page
+        - confluence_search
+        - confluence_create_page
+        - confluence_update_page
+        - confluence_add_comment
+        - confluence_get_page_children
+        - confluence_get_space_page_tree
+        - confluence_move_page
   research-analyst:
     display_name: Research Analyst Agent
     department: exec-product
@@ -81,6 +110,15 @@ roles:
     skills:
       - market-research
       - competitive-analysis
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      atlassian:
+        - jira_get_issue
+        - confluence_get_page
+        - confluence_search
+        - confluence_create_page
+        - confluence_update_page
+        - confluence_get_space_page_tree
   product-manager:
     display_name: Product Manager Agent
     department: exec-product
@@ -99,6 +137,18 @@ roles:
     skills:
       - prd-authoring
       - acceptance-criteria
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - jira_create_issue
+        - confluence_get_page
+        - confluence_search
+        - confluence_create_page
+        - confluence_update_page
+        - confluence_get_space_page_tree
   pm-orchestrator:
     display_name: PM / Delivery Orchestrator Agent
     department: exec-product
@@ -123,6 +173,23 @@ roles:
       - epic-breakdown
       - a2a-task-routing
       - wip-enforcement
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      github:
+        - list_pull_requests
+        - get_pull_request
+        - search_repositories
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - jira_create_issue
+        - jira_update_issue
+        - jira_get_project_issues
+        - jira_get_transitions
+        - jira_transition_issue
+        - confluence_get_page
+        - confluence_search
   developer:
     display_name: Developer Agent
     department: engineering
@@ -145,6 +212,31 @@ roles:
       - feature-implementation
       - unit-testing
       - pr-authoring
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      github:
+        - get_file_contents
+        - get_pull_request
+        - get_pull_request_files
+        - search_code
+        - list_commits
+        - create_branch
+        - create_or_update_file
+        - push_files
+        - create_pull_request
+        - get_pull_request_comments
+        - get_pull_request_reviews
+        - get_pull_request_status
+        - list_pull_requests
+        - search_repositories
+        - add_issue_comment
+        - update_pull_request_branch
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - confluence_get_page
+        - confluence_search
   qa:
     display_name: QA Engineer Agent
     department: engineering
@@ -164,6 +256,23 @@ roles:
     skills:
       - integration-testing
       - acceptance-verification
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      github:
+        - get_file_contents
+        - get_pull_request
+        - get_pull_request_files
+        - search_code
+        - list_commits
+        - get_pull_request_status
+        - create_pull_request_review
+        - search_repositories
+        - add_issue_comment
+      atlassian:
+        - jira_get_issue
+        - jira_search
+        - jira_add_comment
+        - confluence_get_page
   security:
     display_name: Security Engineer Agent
     department: engineering
@@ -185,6 +294,22 @@ roles:
     skills:
       - threat-modeling
       - sast-sca-review
+    # Only the tools this role uses (observed 2026-12-19/20); every schema is sent on every call.
+    tools:
+      github:
+        - get_file_contents
+        - get_pull_request
+        - get_pull_request_files
+        - search_code
+        - list_commits
+        - create_pull_request_review
+        - search_repositories
+        - add_issue_comment
+      atlassian:
+        - jira_get_issue
+        - jira_add_comment
+        - confluence_get_page
+        - confluence_add_comment
   devops:
     display_name: DevOps / GitOps Agent
     department: ops-sre

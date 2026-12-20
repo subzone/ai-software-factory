@@ -53,6 +53,9 @@ class RoleConfig:
     hitl_gates: tuple[str, ...] = ()
     a2a_peers: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
+    # Optional per-server tool allowlist: {"github": ("get_file_contents", ...)}. A server named here
+    # offers only these tools to the role; other servers use the global defaults.
+    tools: dict[str, tuple[str, ...]] = field(default_factory=dict, hash=False, compare=False)
 
 
 @dataclass(frozen=True)
