@@ -122,6 +122,34 @@ class TaskStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_state_next ON tasks (state, next_attempt_at)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS llm_usage (
+                    at TEXT NOT NULL, task_id TEXT, role TEXT, tier TEXT, model TEXT,
+                    prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER, tools INTEGER
+                )
+                """
+            )
+
+    def record_usage(self, *, task_id: str, role: str, tier: str, model: str, usage: dict[str, Any],
+                     tools: int) -> None:
+        details = usage.get("prompt_tokens_details") or {}
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO llm_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (_utc_now(), task_id, role, tier, model, int(usage.get("prompt_tokens") or 0),
+                 int(usage.get("completion_tokens") or 0),
+                 int((details.get("cached_tokens") if isinstance(details, dict) else 0) or 0), tools),
+            )
+
+    def usage_summary(self, since: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role, tier, model, count(*) calls, sum(prompt_tokens) prompt_tokens, "
+                "sum(completion_tokens) completion_tokens, sum(cached_tokens) cached_tokens, "
+                "avg(prompt_tokens) avg_prompt FROM llm_usage WHERE at >= ? GROUP BY role, tier, model "
+                "ORDER BY prompt_tokens DESC", (since,)).fetchall()
+        return [dict(r) for r in rows]
 
     def create_task(
         self,

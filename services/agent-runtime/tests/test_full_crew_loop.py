@@ -100,7 +100,7 @@ class FullCrewIntegrationTests(unittest.TestCase):
                 return memory_router.handle("POST", "/mcp", json.dumps(payload).encode())
             if payload["method"] == "tools/list":
                 if "atlassian" in url:
-                    return 200, {"result": {"tools": [{"name": "create_confluence_page", "description": "Confluence"}]}}
+                    return 200, {"result": {"tools": [{"name": "confluence_create_page", "description": "Confluence"}]}}
                 if "github" in url:
                     return 200, {"result": {"tools": [{"name": "create_pr_review", "description": "Review PR"}]}}
             if payload["method"] == "tools/call":

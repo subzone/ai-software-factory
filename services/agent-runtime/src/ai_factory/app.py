@@ -155,6 +155,11 @@ class FactoryRouter:
                 return HTTPStatus.OK, self.pipeline.unblock(parts[1].upper(), str(args.get("stage") or ""))
             except Exception as exc:  # noqa: BLE001 - PipelineError and dispatch failures go back to the caller
                 return HTTPStatus.CONFLICT, {"error": str(exc)}
+        if parts == ["usage"] and method == "GET":
+            if self.executor is None:
+                return HTTPStatus.NOT_FOUND, {"error": "Task store not enabled"}
+            since = (parse_qs(urlparse(path).query).get("since") or [""])[0]
+            return HTTPStatus.OK, {"usage": self.executor.store.usage_summary(since)}
         if parts == ["tasks"]:
             if method != "GET":
                 return HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"}

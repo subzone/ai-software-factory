@@ -20,6 +20,19 @@ STRIPPED_TOOL_PARAMS: dict[str, frozenset[str]] = {
 }
 HIDDEN_TOOLS = frozenset({"confluence_upload_attachments"})
 
+# Servers with large tool catalogues are cut to the tools agents actually use. Every tool schema is
+# sent on every model call: the full Atlassian catalogue alone was 97 tools (~25k tokens per call),
+# of which agents used about 15. Servers not listed here offer all their tools.
+ALLOWED_TOOLS: dict[str, frozenset[str]] = {
+    "atlassian": frozenset({
+        "jira_get_issue", "jira_search", "jira_add_comment", "jira_create_issue", "jira_update_issue",
+        "jira_transition_issue", "jira_get_transitions", "jira_get_project_issues",
+        "confluence_get_page", "confluence_search", "confluence_create_page", "confluence_update_page",
+        "confluence_add_comment", "confluence_get_page_children", "confluence_get_space_page_tree",
+        "confluence_move_page",
+    }),
+}
+
 
 def _agent_schema(name: str, schema: dict[str, Any] | None) -> dict[str, Any]:
     schema = dict(schema or {"type": "object", "properties": {}})
@@ -217,6 +230,9 @@ class MCPToolRouter:
             for tool in tools:
                 name = str(tool.get("name") or "")
                 if not name or name in FORBIDDEN_MCP_TOOLS or name in HIDDEN_TOOLS:
+                    continue
+                allowed = ALLOWED_TOOLS.get(server_name)
+                if allowed is not None and name not in allowed:
                     continue
                 if name in tool_owners:
                     continue

@@ -79,7 +79,7 @@ class MVPLoopIntegrationTests(unittest.TestCase):
                     return 200, {
                         "result": {
                             "tools": [
-                                {"name": "create_jira_issue", "description": "Create Jira issue"},
+                                {"name": "jira_create_issue", "description": "Create Jira issue"},
                             ]
                         }
                     }
@@ -94,7 +94,7 @@ class MVPLoopIntegrationTests(unittest.TestCase):
             if payload["method"] == "tools/call":
                 tname = payload["params"]["name"]
                 external_calls.append(f"mcp:{tname}")
-                if tname == "create_jira_issue":
+                if tname == "jira_create_issue":
                     return 200, {"result": {"key": "FACT-101"}}
                 if tname == "create_pull_request":
                     return 200, {"result": {"pr_url": "https://github.com/subzone/app/pull/42"}}
@@ -177,7 +177,7 @@ class MVPLoopIntegrationTests(unittest.TestCase):
                                             "id": "pm-1",
                                             "type": "function",
                                             "function": {
-                                                "name": "create_jira_issue",
+                                                "name": "jira_create_issue",
                                                 "arguments": json.dumps({"project": "FACT", "summary": "Implement Auth"}),
                                             },
                                         }
@@ -436,7 +436,7 @@ class MVPLoopIntegrationTests(unittest.TestCase):
         self.assertEqual(qa_tasks[0].hitl_gate, "pr_merge")
 
         # Verify Jira, Sandbox Argo Workflows, and GitHub PR were invoked, and all Mattermost posts share one thread
-        self.assertIn("mcp:create_jira_issue", external_calls)
+        self.assertIn("mcp:jira_create_issue", external_calls)
         self.assertIn("mcp:create_pull_request", external_calls)
         self.assertEqual(
             [c for c in external_calls if c.startswith("kube:POST:")],

@@ -521,6 +521,14 @@ class AgentExecutor:
                 )
                 self._notify(role, failed)
                 return failed
+            try:
+                self.store.record_usage(task_id=record.task_id, role=role.role, tier=role.model_tier,
+                                        model=response.model, usage=response.usage, tools=len(tools))
+                print(json.dumps({"llm_usage": {"role": role.role, "tier": role.model_tier,
+                                                "model": response.model, **{k: response.usage.get(k) for k in
+                                                ("prompt_tokens", "completion_tokens")}}}), flush=True)
+            except Exception as exc:  # noqa: BLE001 - accounting must never break a task
+                print(f"usage logging failed: {exc}", file=sys.stderr)
             if record.attempts:
                 # attempts counts consecutive model failures: a successful call resets it.
                 record = self.store.update_task(record.task_id, attempts=0) or record

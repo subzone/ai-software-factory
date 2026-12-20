@@ -127,8 +127,8 @@ class SRELoopIntegrationTests(unittest.TestCase):
                     return 200, {
                         "result": {
                             "tools": [
-                                {"name": "create_confluence_page", "description": "Create Confluence page"},
-                                {"name": "create_jira_issue", "description": "Create Jira incident"},
+                                {"name": "confluence_create_page", "description": "Create Confluence page"},
+                                {"name": "jira_create_issue", "description": "Create Jira incident"},
                             ]
                         }
                     }
@@ -143,9 +143,9 @@ class SRELoopIntegrationTests(unittest.TestCase):
             if payload["method"] == "tools/call":
                 tname = payload["params"]["name"]
                 recorded_actions.append(f"mcp:{tname}")
-                if tname == "create_jira_issue":
+                if tname == "jira_create_issue":
                     return 200, {"result": {"key": "FACT-201"}}
-                if tname == "create_confluence_page":
+                if tname == "confluence_create_page":
                     return 200, {"result": {"page_id": "conf-999"}}
                 if tname == "create_pull_request":
                     return 200, {"result": {"pr_url": "https://github.com/subzone/argocd-app-of-apps/pull/88"}}
@@ -214,7 +214,7 @@ class SRELoopIntegrationTests(unittest.TestCase):
                                             "id": "sre-4",
                                             "type": "function",
                                             "function": {
-                                                "name": "create_confluence_page",
+                                                "name": "confluence_create_page",
                                                 "arguments": json.dumps({"space": "FACTORY", "title": "Postmortem: mcp-memory OOMKilled"}),
                                             },
                                         },
@@ -222,7 +222,7 @@ class SRELoopIntegrationTests(unittest.TestCase):
                                             "id": "sre-5",
                                             "type": "function",
                                             "function": {
-                                                "name": "create_jira_issue",
+                                                "name": "jira_create_issue",
                                                 "arguments": json.dumps({"project": "FACT", "summary": "FACT-201 mcp-memory OOMKilled"}),
                                             },
                                         },
@@ -398,8 +398,8 @@ class SRELoopIntegrationTests(unittest.TestCase):
             self.assertIn("obs:http://prometheus:80/api/v1/query", recorded_actions)
             self.assertIn("obs:http://loki:3100/loki/api/v1/query_range", recorded_actions)
             self.assertIn("obs:http://argocd:80/api/v1/applications/mcp-memory", recorded_actions)
-            self.assertIn("mcp:create_confluence_page", recorded_actions)
-            self.assertIn("mcp:create_jira_issue", recorded_actions)
+            self.assertIn("mcp:confluence_create_page", recorded_actions)
+            self.assertIn("mcp:jira_create_issue", recorded_actions)
             self.assertIn("mcp:create_pull_request", recorded_actions)
             self.assertIn(
                 "kube:POST:/apis/argoproj.io/v1alpha1/namespaces/ai-factory-sandboxes/workflows",

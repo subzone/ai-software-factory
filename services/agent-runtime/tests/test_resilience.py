@@ -506,6 +506,31 @@ class ResilienceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ex.retry_failed_task(rec.task_id)  # completed, not failed
 
+    def test_atlassian_catalogue_is_trimmed_and_usage_is_recorded(self) -> None:
+        names = ["jira_get_issue", "jira_create_sprint", "confluence_get_page", "jira_delete_issue"]
+
+        def fake_mcp(url: str, payload: dict[str, Any], timeout: int):
+            if payload["method"] == "tools/list":
+                return 200, {"result": {"tools": [{"name": n, "description": n} for n in names]}}
+            return 200, {"result": {"ok": True}}
+
+        offered: list[list[str]] = []
+
+        def fake_llm(url, headers, payload, timeout):
+            offered.append([t["function"]["name"] for t in payload.get("tools") or []])
+            reply = _llm_reply("done")
+            reply.update(model="nvidia_nim/qwen/qwen4-35b-a3b", usage={"prompt_tokens": 1200, "completion_tokens": 40})
+            return 200, reply
+
+        router = MCPToolRouter(endpoints={"atlassian": "http://mcp:9000/mcp"}, transport=fake_mcp)
+        ex = self._executor(fake_llm, router)
+        ex.submit_task("product-manager", {"prompt": "write", "fromRole": "pipeline"})
+        self.assertEqual(sorted(offered[0]), ["confluence_get_page", "jira_get_issue"])
+        usage = self.store.usage_summary()
+        self.assertEqual((usage[0]["role"], usage[0]["calls"], usage[0]["prompt_tokens"]), ("product-manager", 1, 1200))
+        status, body = FactoryRouter(registry=self.registry, base_url="http://x", executor=ex).handle("GET", "/usage")
+        self.assertEqual((status, body["usage"][0]["model"]), (200, "nvidia_nim/qwen/qwen4-35b-a3b"))
+
     def test_rate_gate_paces_model_calls(self) -> None:
         from ai_factory.llm import RateGate
 
