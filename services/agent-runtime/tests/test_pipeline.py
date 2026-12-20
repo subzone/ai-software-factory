@@ -27,6 +27,7 @@ class World:
                                        "statuses": [{"context": "ci/tests", "state": "success"}]}
         self.branches_with_commits: set[str] = set()
         self.events: list[dict[str, Any]] = []
+        self.retried: list[str] = []
 
     def add_issue(self, key: str, status: str = "To Do", description: str = "", parent: str = "KAN-6") -> None:
         self.issues[key] = {"key": key, "summary": f"Build {key}", "status": {"name": status},
@@ -122,6 +123,10 @@ class World:
                                     "metadata": {"hitl": t.get("hitl", {})}}}
         if method == "tasks/cancel":
             self.tasks[params["id"]]["state"] = "canceled"
+            return 200, {"result": {}}
+        if method == "tasks/retry":
+            self.retried.append(params["id"])
+            self.tasks[params["id"]].update(state="working", message="retrying")
             return 200, {"result": {}}
         raise AssertionError(method)
 
@@ -551,6 +556,31 @@ class TicketPipelineTests(unittest.TestCase):
         assert ini is not None
         self.assertEqual((ini.stage, ini.rounds), ("adr_review", 0))
         self.assertEqual(self.w.last("security")["action"], "threat_model_adr")
+
+    def test_model_outage_failures_are_retried_not_counted(self) -> None:
+        clock = [1_000.0]
+        self.w.add_issue("KAN-93")
+        p = self.pipeline(clock=lambda: clock[0], outage_retry_seconds=600)
+        p.tick()
+        outage = "Giving up after 10 attempts: LiteLLM request failed for tier 'tier-coder': HTTP 429"
+        self.w.finish("developer", outage, state="failed")
+        p.tick()
+        item = self.store.get("KAN-93")
+        assert item is not None
+        self.assertEqual((item.stage, item.retries, self.w.retried), ("dev", 0, []))  # waits, counts nothing
+        clock[0] += 601
+        p.tick()
+        self.assertEqual(self.w.retried, [item.dev_task])  # same task sent back to work
+        self.w.branches_with_commits.add("feat/kan-93")
+        self.w.finish("developer", "done")
+        p.tick()
+        self.assertEqual({s["role"] for s in self.w.sent[-2:]}, {"qa", "security"})
+        self.w.finish("security", outage.replace("tier-coder", "tier-architect"), state="failed")
+        self.w.finish("qa", "VERDICT: APPROVE")
+        p.tick()
+        item = self.store.get("KAN-93")
+        assert item is not None
+        self.assertEqual((item.stage, item.retries), ("review", 0))  # a failed review is not "no verdict"
 
 if __name__ == "__main__":
     unittest.main()

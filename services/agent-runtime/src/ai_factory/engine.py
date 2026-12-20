@@ -342,6 +342,21 @@ class AgentExecutor:
         self._notify(role, updated)
         return updated
 
+    def retry_failed_task(self, task_id: str, reason: str = "Retrying after a model-provider outage") -> TaskRecord:
+        """Put a task that failed (e.g. the model provider was down) back to work, keeping its progress."""
+        record = self.store.get_task(task_id)
+        if record is None:
+            raise KeyError(f"Task '{task_id}' not found")
+        if record.state != TaskState.FAILED:
+            raise ValueError(f"Task '{task_id}' is {record.state.value}, not failed")
+        role = self._require_role(record.role)
+        updated = self.store.update_task(
+            task_id, state=TaskState.WORKING, message=reason, attempts=1,  # >0: the agent gets the resume note
+            next_attempt_at=_utc_now().isoformat(),
+        )
+        self._notify(role, updated)
+        return updated
+
     # ------------------------------------------------------- background execution
 
     def start_background(self, *, poll_seconds: float = 5.0, recover: bool = True) -> None:
@@ -506,6 +521,9 @@ class AgentExecutor:
                 )
                 self._notify(role, failed)
                 return failed
+            if record.attempts:
+                # attempts counts consecutive model failures: a successful call resets it.
+                record = self.store.update_task(record.task_id, attempts=0) or record
 
             if not response.tool_calls:
                 final = with_posted_findings(response.content or "", posted_review)

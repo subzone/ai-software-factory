@@ -242,7 +242,7 @@ class ResilienceTests(unittest.TestCase):
         done = _wait_for_state(self.store, interrupted.task_id, TaskState.COMPLETED)
         assert done is not None
         self.assertEqual(done.state, TaskState.COMPLETED)
-        self.assertEqual(done.attempts, 1)
+        self.assertEqual(done.attempts, 0)  # resumed (note sent), then the successful call reset the count
         self.assertEqual(notes, [RESUME_NOTE])
         self.assertEqual(self.store.get_task(foreign.task_id).state, TaskState.WORKING)  # type: ignore[union-attr]
 
@@ -483,6 +483,28 @@ class ResilienceTests(unittest.TestCase):
         halted = ex.submit_task("qa", {"prompt": "review", "contextId": "jira-KAN-1"})
         self.assertEqual(halted.state, TaskState.INPUT_REQUIRED)
         self.assertIn("Circuit breaker", halted.message)
+
+    def test_failed_task_can_be_retried_and_failure_count_resets_on_success(self) -> None:
+        calls = {"n": 0}
+
+        def flaky(url, headers, payload, timeout):  # the client retries 429s itself: fail 2 whole runs
+            calls["n"] += 1
+            return (429, {"error": "busy"}) if calls["n"] <= 6 else (200, _llm_reply("done"))
+
+        ex = self._executor(flaky, max_task_attempts=2, retry_base_seconds=0, retry_max_seconds=0)
+        rec = ex.submit_task("qa", {"prompt": "review"})
+        ex.run_due_retries()
+        failed = _wait_for_state(self.store, rec.task_id, TaskState.FAILED)
+        assert failed is not None
+        self.assertEqual(failed.state, TaskState.FAILED)
+        retried = ex.retry_failed_task(rec.task_id)
+        self.assertEqual((retried.state, retried.attempts), (TaskState.WORKING, 1))
+        ex.run_due_retries()
+        done = _wait_for_state(self.store, rec.task_id, TaskState.COMPLETED)
+        assert done is not None
+        self.assertEqual((done.state, done.attempts), (TaskState.COMPLETED, 0))
+        with self.assertRaises(ValueError):
+            ex.retry_failed_task(rec.task_id)  # completed, not failed
 
     def test_rate_gate_paces_model_calls(self) -> None:
         from ai_factory.llm import RateGate

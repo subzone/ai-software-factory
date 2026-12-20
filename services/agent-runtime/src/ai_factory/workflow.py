@@ -247,11 +247,14 @@ class TicketPipeline:
         research: bool = True,
         require_ci: bool = True,
         ci_wait_seconds: int = 900,
+        outage_retry_seconds: float = 600.0,
     ) -> None:
         # No CI result is not a pass: approved PRs wait for a green status, then block if none arrives.
         self.require_ci = require_ci
         self.ci_wait_seconds = ci_wait_seconds
         self._ci_wait: dict[str, float] = {}
+        self.outage_retry_seconds = outage_retry_seconds
+        self._outage_park: dict[str, float] = {}
         self.confluence_url = confluence_url.rstrip("/")
         self.research = research
         self.planning = planning
@@ -825,7 +828,10 @@ class TicketPipeline:
         result = resp.get("result") or {}
         st = result.get("status") or {}
         hitl = (result.get("metadata") or {}).get("hitl") or {}
-        return str(st.get("state") or ""), str(st.get("message") or ""), hitl
+        state, message = str(st.get("state") or ""), str(st.get("message") or "")
+        if self._outage(state, message):
+            return self._retry_later(role, task_id, message), message, hitl
+        return state, message, hitl
 
     # ----------------------------------------------------------------- stages
 
@@ -1147,7 +1153,35 @@ class TicketPipeline:
         if status >= 400:
             raise PipelineError(f"{role} runtime unreachable ({status})")
         st = (resp.get("result") or {}).get("status") or {}
-        return str(st.get("state") or ""), str(st.get("message") or "")
+        state, message = str(st.get("state") or ""), str(st.get("message") or "")
+        if self._outage(state, message):
+            return self._retry_later(role, task_id, message), message
+        return state, message
+
+    _OUTAGE_MARKERS = ("LiteLLM request failed", "LLM temporarily unavailable", "No deployments available")
+
+    @classmethod
+    def _outage(cls, state: str, message: str) -> bool:
+        """The task failed because the model provider was down, not because of the work itself."""
+        return state == "failed" and any(m in message for m in cls._OUTAGE_MARKERS)
+
+    def _retry_later(self, role: str, task_id: str, message: str) -> str:
+        """Outage failures do not count as outcomes: wait, then send the same task back to work.
+
+        Returns the state callers should see: always "working", so every stage simply keeps waiting.
+        """
+        now = self._clock()
+        due = self._outage_park.setdefault(task_id, now + self.outage_retry_seconds)
+        if now < due:
+            return "working"
+        self._outage_park.pop(task_id, None)
+        status, resp = self._a2a(self._a2a_url(role), {
+            "jsonrpc": "2.0", "id": "pipeline-retry", "method": "tasks/retry",
+            "params": {"id": task_id, "reason": "Model provider was unavailable; the pipeline retries this task."},
+        }, 15)
+        if status >= 400:
+            print(f"Retry of {role} task {task_id} failed ({status}): {str(resp)[:200]}", file=sys.stderr)
+        return "working"
 
     def _cancel(self, role: str, task_id: str, reason: str) -> None:
         if task_id:

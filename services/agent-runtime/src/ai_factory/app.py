@@ -88,7 +88,7 @@ def build_executor_from_env(registry: RoleRegistry, base_url: str) -> AgentExecu
         bridge_notifier=notifier,
         max_context_tasks=max_context_tasks,
         workers=_env_int("FACTORY_WORKERS", 2),
-        max_task_attempts=_env_int("FACTORY_TASK_MAX_ATTEMPTS", 5),
+        max_task_attempts=_env_int("FACTORY_TASK_MAX_ATTEMPTS", 10),
         retry_base_seconds=_env_float("FACTORY_RETRY_BASE_SECONDS", 30.0),
         retry_max_seconds=_env_float("FACTORY_RETRY_MAX_SECONDS", 900.0),
         max_tool_result_chars=_env_int("FACTORY_MAX_TOOL_RESULT_CHARS", 8000),
@@ -335,6 +335,21 @@ class FactoryRouter:
                     "id": rpc_id,
                     "error": {"code": -32004, "message": str(exc)},
                 }
+            return HTTPStatus.OK, {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": record.to_a2a_result(role_cfg.model_tier, role_cfg.mattermost_channel),
+            }
+
+        if method == "tasks/retry":
+            task_id = str(params.get("id") or "")
+            try:
+                record = self.executor.retry_failed_task(task_id, reason=str(params.get("reason") or
+                                                                         "Retrying after a model-provider outage"))
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32004, "message": str(exc)}}
+            except ValueError as exc:
+                return HTTPStatus.BAD_REQUEST, {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": str(exc)}}
             return HTTPStatus.OK, {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
