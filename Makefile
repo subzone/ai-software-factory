@@ -16,6 +16,7 @@ test:
 	PYTHONPATH=services/mcp-sandbox/src python3 -m unittest discover -s services/mcp-sandbox/tests -p "test_*.py" -v
 	PYTHONPATH=services/mcp-observability/src python3 -m unittest discover -s services/mcp-observability/tests -p "test_*.py" -v
 	PYTHONPATH=services/mcp-security/src python3 -m unittest discover -s services/mcp-security/tests -p "test_*.py" -v
+	PYTHONPATH=services/agent-builder/src python3 -m unittest discover -s services/agent-builder/tests -p "test_*.py" -v
 	PYTHONPATH=services/mcp-memory/src python3 -m unittest discover -s services/mcp-memory/tests -p "test_*.py" -v
 
 bootstrap-atlassian-dry-run:

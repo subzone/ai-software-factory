@@ -52,3 +52,9 @@ jobs:
         env:
           PYTHONPATH: services/mcp-memory/src
         run: python3 -m unittest discover -s services/mcp-memory/tests -p "test_*.py" -v
+      - name: Run agent-builder tests
+        env:
+          PYTHONPATH: services/agent-builder/src
+        run: |
+          python3 -m pip install -q -r services/agent-builder/requirements.txt
+          python3 -m unittest discover -s services/agent-builder/tests -p "test_*.py" -v
