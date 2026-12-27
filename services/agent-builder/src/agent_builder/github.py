@@ -56,8 +56,9 @@ class Repository:
             return cached[1]
         found = self._call("GET", f"/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(key[1], safe='')}")
         text = base64.b64decode(found["content"]).decode()
-        self._cache = {k: v for k, v in self._cache.items() if v[0] > time.monotonic()}
-        self._cache[key] = (time.monotonic() + CACHE_SECONDS, text)
+        now = time.monotonic()
+        # A new dict each time: other threads may be reading the old one
+        self._cache = {**{k: v for k, v in self._cache.items() if v[0] > now}, key: (now + CACHE_SECONDS, text)}
         return text
 
     def agent(self, name: str, ref: str = "") -> dict[str, Any]:
@@ -121,7 +122,7 @@ class Repository:
 
     def publish(self, change: dict[str, Any]) -> None:
         self._call("PUT", f"/pulls/{change['number']}/merge", {"sha": change["sha"], "merge_method": "squash"})
-        self._cache.clear()
+        self._cache = {}
         self._delete_branch(change["name"])
 
     def discard(self, change: dict[str, Any]) -> None:

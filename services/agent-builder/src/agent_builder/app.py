@@ -69,8 +69,8 @@ class ChatUsers:
             raise Refused(502, "The chat can't confirm who you are right now.") from None
         except (OSError, ValueError, KeyError, TypeError):
             raise Refused(502, "The chat can't confirm who you are right now.") from None
-        self._known = {k: v for k, v in self._known.items() if v[0] > now}
-        self._known[key] = (now + 60, user)
+        # A new dict each time: other threads may be reading the old one
+        self._known = {**{k: v for k, v in self._known.items() if v[0] > now}, key: (now + 60, user)}
         return user
 
 
