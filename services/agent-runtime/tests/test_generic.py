@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import unittest
@@ -101,6 +102,13 @@ class GenericServerTests(unittest.TestCase):
                 self.post(url, body)
             self.assertEqual(caught.exception.code, status)
             caught.exception.close()
+
+    def test_refuses_negative_content_length(self):
+        url = self.serve(FakeModel())
+        connection = http.client.HTTPConnection(url.removeprefix("http://"), timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/v1/chat/completions", headers={"Content-Length": "-1"})
+        self.assertEqual(connection.getresponse().status, 400)
 
 
 if __name__ == "__main__":

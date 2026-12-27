@@ -137,6 +137,8 @@ def make_handler(agent: GenericAgent) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length > MAX_BODY_BYTES:
                     return self._error(413, "The conversation is too long")
+                if length < 0:  # read() would wait for the end of the connection
+                    raise ValueError
                 body = json.loads(self.rfile.read(length))
                 history = body["messages"]
                 if not isinstance(history, list) or not all(isinstance(m, dict) for m in history):
