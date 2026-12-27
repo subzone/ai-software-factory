@@ -25,7 +25,7 @@ import uuid
 from collections import deque
 from email import message_from_bytes, policy
 from email.message import EmailMessage
-from email.utils import format_datetime, getaddresses, make_msgid
+from email.utils import format_datetime, getaddresses
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from html.parser import HTMLParser
@@ -161,7 +161,8 @@ class EmailAgent:
         self._marker = f"agent-{agent.name}"
         self.to_approve, self.approved, self.done = (
             f"Agent {agent.name} - {step}" for step in ("to approve", "approved", "done"))
-        self._key = hashlib.sha256(f"approval:{agent.name}:{account.password}".encode()).digest()
+        # Slow to compute on purpose: a signed request must not help anyone to guess the password.
+        self._key = hashlib.scrypt(account.password.encode(), salt=f"approval:{agent.name}".encode(), n=2**14, r=8, p=1)
         self._handled_at: deque[float] = deque()
         self._finished: set[str] = set()  # UIDs that need no second look, so they are not fetched every minute
         self._failures: dict[str, int] = {}
@@ -221,14 +222,22 @@ class EmailAgent:
         automatic = is_automatic(headers)
         if own or (automatic and not self._include_automatic) or not matches(headers, self._rules):
             return "not for this agent"
-        email = parse(mailbox.message(uid))
+        raw = mailbox.message(uid)
+        email = parse(raw)
         self._handled_at.append(time.monotonic())
         reply, requests = self._decide(email, can_reply=self._can_reply and not automatic)
 
-        # Drafts and requests are harmless if they appear twice, so they come before the marker: a crash
-        # in between must not lose the email. Sending comes after it, so that nobody gets two replies.
-        for tool, arguments in requests:
-            mailbox.add(self.to_approve, self._request(email, tool, arguments))
+        # Requests and drafts come before the marker, because a crash in between must not lose the email.
+        # Requests have fixed ids, so handling the email again doesn't add them twice. Sending comes after
+        # the marker, so that nobody gets two replies.
+        source = hashlib.sha256(uid.encode() + raw).hexdigest()[:32]
+        for number, (tool, arguments) in enumerate(requests):
+            request_id = f"{source}.{number}"
+            places = ((self.to_approve, request_id), (self.approved, request_id), (self.done, f"done.{request_id}"))
+            if not any(mailbox.contains(folder, self._message_id(name)) for folder, name in places):
+                mailbox.add(self.to_approve, self._request(email, request_id, tool, arguments))
+        if requests:
+            mailbox.select(self._folder)
         send = bool(reply) and self._sends_replies and self._may_send(email)
         if reply and not send:
             mailbox.add(mailbox.drafts_folder(), self._reply(email, reply), "\\Draft")
@@ -279,15 +288,22 @@ class EmailAgent:
 
     def _may_send(self, email: EmailMessage) -> bool:
         """Send only to a sender whose address our own mail provider has checked; otherwise leave a draft."""
-        checks = email.get_all("Authentication-Results") or [""]
-        verified = re.search(r"\bdmarc=pass\b", str(checks[0]), re.IGNORECASE)  # the newest header is on top
         senders = addresses(email, "From")
-        return bool(verified) and len(senders) == 1 and set(addresses(email, "Reply-To")) <= set(senders)
+        if len(senders) != 1 or not set(addresses(email, "Reply-To")) <= set(senders):
+            return False
+        # Senders can add such headers too. Our provider's is on top and starts with its own name.
+        # Quoted text and comments can hold anything, so they don't count.
+        newest = re.sub(r'"[^"]*"|\([^()]*\)', "", header(email, "Authentication-Results")).lower()
+        server, *results = [part.split() for part in newest.split(";")]
+        if not self._account.auth_server or server[:1] != [self._account.auth_server.lower()]:
+            return False
+        domain = senders[0].rpartition("@")[2]
+        return any(result[:1] == ["dmarc=pass"] and f"header.from={domain}" in result for result in results)
 
     def _reply(self, email: EmailMessage, text: str) -> EmailMessage:
         subject, message_id = header(email, "Subject"), header(email, "Message-ID")
         reply = self._message(subject if subject.lower().startswith("re:") else f"Re: {subject}".strip())
-        reply["To"] = (addresses(email, "Reply-To") or addresses(email, "From"))[0]
+        reply["To"] = addresses(email, "From")[0]  # not Reply-To, which can name anyone
         if message_id:
             reply["In-Reply-To"] = message_id
             reply["References"] = f"{header(email, 'References')} {message_id}".strip()
@@ -295,12 +311,15 @@ class EmailAgent:
         reply.set_content(f"{text}\n\nOn {header(email, 'Date')}, {header(email, 'From')} wrote:\n{quoted}\n")
         return reply
 
-    def _message(self, subject: str) -> EmailMessage:
+    def _message_id(self, name: str) -> str:
+        return f"<{name}@{self._account.address.rpartition('@')[2]}>"
+
+    def _message(self, subject: str, name: str = "") -> EmailMessage:
         message = EmailMessage()
         message["From"] = self._account.address
         message["Subject"] = subject
         message["Date"] = format_datetime(datetime.now(timezone.utc))
-        message["Message-ID"] = make_msgid(domain=self._account.address.rpartition("@")[2])
+        message["Message-ID"] = self._message_id(name or uuid.uuid4().hex)
         return message
 
     # Approved actions
@@ -308,8 +327,8 @@ class EmailAgent:
     def _sign(self, payload: bytes) -> str:
         return hmac.new(self._key, payload, hashlib.sha256).hexdigest()
 
-    def _request(self, email: EmailMessage, tool: str, arguments: dict[str, Any]) -> EmailMessage:
-        message = self._message(f"Approve {tool}? {header(email, 'Subject')}"[:200])
+    def _request(self, email: EmailMessage, request_id: str, tool: str, arguments: dict[str, Any]) -> EmailMessage:
+        message = self._message(f"Approve {tool}? {header(email, 'Subject')}"[:200], request_id)
         message["To"] = self._account.address
         shown = json.dumps(arguments, ensure_ascii=False, indent=2)
         message.set_content(
@@ -318,13 +337,13 @@ class EmailAgent:
             "To refuse, delete it.\n\n"
             f"The email that led to this\nFrom: {header(email, 'From')}\nSubject: {header(email, 'Subject')}\n\n"
             f"{body_text(email)[:2000]}\n")
-        payload = json.dumps({"id": uuid.uuid4().hex, "tool": tool, "arguments": arguments}).encode()
+        payload = json.dumps({"id": request_id, "tool": tool, "arguments": arguments}).encode()
         signed = {"payload": base64.b64encode(payload).decode(), "signature": self._sign(payload)}
         message.add_attachment(json.dumps(signed).encode(), maintype="application", subtype="json",
                                filename=REQUEST_FILE)
         return message
 
-    def _read_request(self, message: EmailMessage) -> tuple[str, dict[str, Any]] | None:
+    def _read_request(self, message: EmailMessage) -> tuple[str, str, dict[str, Any]] | None:
         """The tool call in an approved message, or None if this agent did not write that message."""
         for part in message.iter_attachments():
             if part.get_filename() != REQUEST_FILE:
@@ -334,7 +353,7 @@ class EmailAgent:
                 payload = base64.b64decode(signed["payload"])
                 if hmac.compare_digest(self._sign(payload), str(signed["signature"])):
                     request = json.loads(payload)
-                    return request["tool"], request["arguments"]
+                    return request["id"], request["tool"], request["arguments"]
             except (ValueError, KeyError, TypeError):
                 pass
         return None
@@ -348,7 +367,12 @@ class EmailAgent:
             if request is None:
                 print(f"email: message {uid} in \"{self.approved}\" is not a request from this agent", flush=True)
                 continue
-            tool, arguments = request
+            request_id, tool, arguments = request
+            repeated = mailbox.contains(self.done, self._message_id(f"done.{request_id}"))
+            mailbox.select(self.approved)
+            if repeated:  # for example, a copy of a request that has already run
+                mailbox.delete(uid)
+                continue
             try:
                 if tool not in self._agent.approval_tools:
                     raise PermissionError(f"this agent may no longer use {tool}")
@@ -359,7 +383,8 @@ class EmailAgent:
             except Exception as exc:  # noqa: BLE001 - the person has to see why it failed
                 failed, result = True, str(exc)
             print(f"email: approved action {tool} {'failed' if failed else 'done'}", flush=True)
-            record = self._message(f"{'Failed' if failed else 'Done'}: {header(message, 'Subject')}"[:200])
+            record = self._message(f"{'Failed' if failed else 'Done'}: {header(message, 'Subject')}"[:200],
+                                   f"done.{request_id}")
             record["To"] = self._account.address
             record.set_content(f"{tool} {'failed' if failed else 'is done'}.\n\nWith:\n"
                                f"{json.dumps(arguments, ensure_ascii=False, indent=2)}\n\nResult:\n{result[:8000]}\n")
@@ -375,6 +400,7 @@ def start_email_agent(agent: GenericAgent, definition: dict[str, Any], trigger: 
         password=os.environ["MAIL_PASSWORD"],
         imap_host=os.environ["MAIL_IMAP_HOST"],
         smtp_host=os.environ["MAIL_SMTP_HOST"],
+        auth_server=os.environ.get("MAIL_AUTH_SERVER", ""),
     )
     worker = EmailAgent(agent, definition, trigger, account)
     threading.Thread(target=worker.run_forever, daemon=True, name="email").start()

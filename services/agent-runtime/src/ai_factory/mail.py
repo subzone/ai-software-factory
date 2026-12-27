@@ -30,6 +30,8 @@ class MailAccount:
     password: str
     imap_host: str
     smtp_host: str
+    # The name our own mail provider writes at the start of its Authentication-Results header
+    auth_server: str = ""
 
     @contextmanager
     def open(self) -> Iterator["Mailbox"]:
@@ -96,6 +98,11 @@ class Mailbox:
             criteria += ["SINCE", f"{since.day}-{MONTHS[since.month - 1]}-{since.year}"]
         data = self._run(self._imap.uid, "SEARCH", *criteria)
         return sorted((data[0] or b"").decode().split(), key=int)
+
+    def contains(self, folder: str, message_id: str) -> bool:
+        """Whether a message with this Message-ID is in the folder. Selects the folder."""
+        self.select(folder)
+        return bool((self._run(self._imap.uid, "SEARCH", "HEADER", "Message-ID", f'"{message_id}"')[0] or b"").split())
 
     def mark(self, uid: str, marker: str) -> None:
         """Set the marker and make sure that the server kept it."""

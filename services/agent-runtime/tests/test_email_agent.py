@@ -57,6 +57,10 @@ class FakeMailbox:
     def unmarked(self, marker, days=None):
         return [uid for uid in self.folders[self.selected] if uid not in self.marked]
 
+    def contains(self, folder, message_id):
+        self.selected = folder
+        return any(m["Message-ID"] == message_id for m in self.read(folder))
+
     def mark(self, uid, marker):
         self.marked.add(uid)
 
@@ -82,7 +86,7 @@ class FakeMailbox:
 
 
 class FakeAccount:
-    address, password = "support@me.test", "secret"
+    address, password, auth_server = "support@me.test", "secret", "mx.me.test"
 
     def __init__(self, mailbox):
         self.mailbox, self.sent = mailbox, []
@@ -147,6 +151,26 @@ class EmailAgentTests(unittest.TestCase):
         [record] = box.read(agent.done)
         self.assertIn("SAP-1", record.get_content())
 
+    def test_crash_before_the_marker_does_not_repeat_an_action(self):
+        box = FakeMailbox(incoming())
+        turns = (call("ticket", title="Late"), [{"content": "Done"}])
+        agent, _ = self.build(box, *turns, *turns)
+        with mock.patch.object(box, "mark", side_effect=OSError("gone")), self.assertRaises(OSError):
+            agent.poll()
+        copy = dict(box.folders[agent.to_approve])
+        box.move_all(agent.to_approve, agent.approved)
+        agent.poll()
+        self.assertEqual((len(self.tool_calls), box.folders[agent.to_approve]), (1, {}))
+        box.folders[agent.approved] = {"300": next(iter(copy.values()))}  # approving a copy does nothing either
+        agent.poll()
+        self.assertEqual((len(self.tool_calls), box.folders[agent.approved]), (1, {}))
+
+    def test_replies_go_to_the_sender_and_not_to_reply_to(self):
+        box = FakeMailbox(incoming(Reply_To="victim@other.test"))
+        agent, _ = self.build(box, call("email_reply", text="Hi"), [{"content": "Done"}])
+        agent.poll()
+        self.assertEqual(box.read("Drafts")[0]["To"], "ana@example.com")
+
     def test_forged_or_foreign_message_in_the_approved_folder_does_nothing(self):
         box = FakeMailbox(incoming())
         agent, _ = self.build(box, call("ticket", title="Real"), [{"content": "Done"}])
@@ -187,6 +211,9 @@ class EmailAgentTests(unittest.TestCase):
             (incoming(), 0),
             (incoming(**verified, Reply_To="victim@other.test"), 0),
             (incoming(Authentication_Results="mx.me.test; dmarc=fail"), 0),
+            (incoming(Authentication_Results="mx.evil.test; dmarc=pass header.from=example.com"), 0),
+            (incoming(Authentication_Results="mx.me.test; dmarc=pass header.from=other.test"), 0),
+            (incoming(Authentication_Results='mx.me.test; spf=pass smtp.mailfrom="; dmarc=pass header.from=example.com"'), 0),
         ]
         for raw, sent in cases:
             box = FakeMailbox(raw)
