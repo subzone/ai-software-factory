@@ -223,6 +223,14 @@ class EmailAgentTests(unittest.TestCase):
             for message in account.sent:
                 self.assertEqual(message["Auto-Submitted"], "auto-replied")
 
+    def test_same_action_in_other_words_is_requested_once(self):
+        box = FakeMailbox(incoming())
+        agent, _ = self.build(box, call("ticket", key="SAP-1", text="Export fails"),
+                              call("ticket", key="SAP-1", text="The export fails"),
+                              call("ticket", key="SAP-2", text="Login fails"), [{"content": "Done"}])
+        agent.poll()
+        self.assertEqual(len(box.folders[agent.to_approve]), 2)
+
     def test_does_not_send_while_an_action_waits(self):
         box = FakeMailbox(incoming(Authentication_Results="mx.me.test; dmarc=pass header.from=example.com"))
         agent, account = self.build(box, call("email_reply", text="It is logged."), call("ticket"),

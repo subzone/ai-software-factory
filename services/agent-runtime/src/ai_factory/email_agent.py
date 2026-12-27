@@ -149,6 +149,15 @@ def matches(message: EmailMessage, rules: dict[str, list[str]]) -> bool:
     return "subject" not in rules or any(text.lower() in subject for text in rules["subject"])
 
 
+def same_action(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Whether two calls of a tool differ only in prose. Small models ask twice in slightly other words."""
+    def key(arguments: dict[str, Any]) -> dict[str, Any]:
+        return {name: None if isinstance(value, str) and " " in value.strip() else value
+                for name, value in arguments.items()}
+
+    return key(first) == key(second)
+
+
 class EmailAgent:
     def __init__(self, agent: GenericAgent, definition: dict[str, Any], trigger: dict[str, Any],
                  account: MailAccount) -> None:
@@ -239,7 +248,7 @@ class EmailAgent:
             request_id = f"{source}.{number}"
             places = ((self.to_approve, request_id), (self.approved, request_id), (self.done, f"done.{request_id}"))
             if not any(mailbox.contains(folder, self._message_id(name)) for folder, name in places):
-                mailbox.add(self.to_approve, self._request(email, request_id, tool, arguments))
+                mailbox.add(self.to_approve, self._request(email, request_id, tool, arguments, bool(reply)))
         if requests:
             mailbox.select(self._folder)
         # A reply may mention an action that a person then refuses, so it isn't sent while one is waiting.
@@ -271,8 +280,9 @@ class EmailAgent:
             if name in agent.approval_tools:
                 if len(requests) >= MAX_REQUESTS_PER_EMAIL:
                     return "Refused: too many actions for one email."
-                if (name, arguments) not in requests:
-                    requests.append((name, arguments))
+                if any(name == tool and same_action(arguments, earlier) for tool, earlier in requests):
+                    return "This action already waits for approval. Don't ask for it again."
+                requests.append((name, arguments))
                 return "Not done: a person has to approve this action first." + (UNAPPROVED if reply else "")
             return call_tool(name, arguments)
 
@@ -332,14 +342,16 @@ class EmailAgent:
     def _sign(self, payload: bytes) -> str:
         return hmac.new(self._key, payload, hashlib.sha256).hexdigest()
 
-    def _request(self, email: EmailMessage, request_id: str, tool: str, arguments: dict[str, Any]) -> EmailMessage:
+    def _request(self, email: EmailMessage, request_id: str, tool: str, arguments: dict[str, Any],
+                 has_reply: bool) -> EmailMessage:
         message = self._message(f"Approve {tool}? {header(email, 'Subject')}"[:200], request_id)
         message["To"] = self._account.address
         shown = json.dumps(arguments, ensure_ascii=False, indent=2)
+        note = "A reply to the sender waits in Drafts. Check that it doesn't call this action done too early.\n\n"
         message.set_content(
             f"The agent {self._agent.name} wants to run {tool} with:\n\n{shown}\n\n"
             f"To approve, move this message to the folder \"{self.approved}\".\n"
-            "To refuse, delete it.\n\n"
+            f"To refuse, delete it.\n\n{note if has_reply else ''}"
             f"The email that led to this\nFrom: {header(email, 'From')}\nSubject: {header(email, 'Subject')}\n\n"
             f"{body_text(email)[:2000]}\n")
         payload = json.dumps({"id": request_id, "tool": tool, "arguments": arguments}).encode()
