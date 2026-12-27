@@ -24,6 +24,11 @@ MAX_TOOL_RESULT_CHARS = 8000
 # (payload) -> the `delta` objects of a streamed chat completion
 StreamFn = Callable[[dict[str, Any]], Iterator[dict[str, Any]]]
 
+# (tool name, arguments) -> result
+CallFn = Callable[[str, dict[str, Any]], Any]
+# The one tool that the runtime provides itself, for agents with an email trigger
+EMAIL_REPLY = "email_reply"
+
 
 class ModelError(RuntimeError):
     """The model gateway refused the request or could not be reached."""
@@ -67,15 +72,21 @@ class GenericAgent:
         self.max_turns = int(definition["limits"]["maxTurns"])
         self._stream = stream
         self._router = router
-        # Approval is not built yet, so tools that need it are not offered to the model at all.
-        tools = definition.get("tools") or []
-        allowed = tuple(t["name"] for t in tools if not t.get("requireApproval"))
-        self.withheld_tools = [t["name"] for t in tools if t.get("requireApproval")]
-        servers = tuple(router.endpoints) if allowed else ()
-        self._role = RoleConfig(
+        # A chat has no place to approve a tool call, so tools that need approval are not offered there.
+        # An email agent offers them and asks for approval in its mailbox: see email_agent.py.
+        tools = [t for t in definition.get("tools") or [] if t["name"] != EMAIL_REPLY]
+        self.open_tools = tuple(t["name"] for t in tools if not t.get("requireApproval"))
+        self.approval_tools = tuple(t["name"] for t in tools if t.get("requireApproval"))
+
+    def tools(self, names: tuple[str, ...]) -> tuple[list[dict[str, Any]], CallFn]:
+        """The model's description of the named tools, and the function that calls them."""
+        servers = tuple(self._router.endpoints) if names else ()
+        role = RoleConfig(
             role=self.name, display_name=self.name, department="", model_tier=self.model, mattermost_channel="",
-            max_turns=self.max_turns, allowed_mcps=servers, tools={server: allowed for server in servers},
+            max_turns=self.max_turns, allowed_mcps=servers, tools={server: names for server in servers},
         )
+        specs, owners = self._router.list_tools_for_role(role)
+        return specs, lambda name, arguments: self._router.call_tool(role, name, arguments, owners)
 
     def reply(self, history: list[dict[str, Any]]) -> Iterator[str]:
         """Yield the answer as text pieces, calling tools in between when the model asks for them."""
@@ -85,7 +96,10 @@ class GenericAgent:
             {"role": m["role"], "content": m.get("content") or ""}
             for m in history if m.get("role") in ("user", "assistant")
         ]
-        tools, owners = self._router.list_tools_for_role(self._role)
+        yield from self.converse(messages, *self.tools(self.open_tools))
+
+    def converse(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], call_tool: CallFn) -> Iterator[str]:
+        """Run the model until it answers without asking for a tool. Extends `messages`."""
         for turn in range(1, self.max_turns + 1):
             payload: dict[str, Any] = {"model": self.model, "messages": messages, "stream": True}
             if tools and turn < self.max_turns:  # the last turn must be an answer
@@ -110,11 +124,12 @@ class GenericAgent:
                 for c in calls.values()
             ]})
             for call in calls.values():
-                messages.append({"role": "tool", "tool_call_id": call["id"], "content": self._call_tool(call, owners)})
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": self._result(call, call_tool)})
 
-    def _call_tool(self, call: dict[str, str], owners: dict[str, str]) -> str:
+    @staticmethod
+    def _result(call: dict[str, str], call_tool: CallFn) -> str:
         try:
-            result = self._router.call_tool(self._role, call["name"], json.loads(call["arguments"] or "{}"), owners)
+            result = call_tool(call["name"], json.loads(call["arguments"] or "{}"))
         except Exception as exc:  # noqa: BLE001 - the model sees the failure and can answer without the tool
             return f"Tool error: {exc}"[:MAX_TOOL_RESULT_CHARS]
         return json.dumps(result, ensure_ascii=False)[:MAX_TOOL_RESULT_CHARS]
@@ -218,8 +233,13 @@ def main() -> None:
         model=os.environ.get("MODEL_NAME", ""),
     )
     port = int(os.environ.get("PORT", "8080"))
-    if agent.withheld_tools:
-        print(f"tools waiting for approval support: {agent.withheld_tools}", flush=True)
+    if agent.approval_tools:
+        print(f"tools that need approval, not offered in the chat: {', '.join(agent.approval_tools)}", flush=True)
+    for trigger in definition.get("triggers") or []:
+        if trigger["type"] == "email":
+            from .email_agent import start_email_agent
+
+            start_email_agent(agent, definition, trigger)
     print(f"agent {agent.name} listening on :{port}, model {agent.model}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), make_handler(agent)).serve_forever()
 
