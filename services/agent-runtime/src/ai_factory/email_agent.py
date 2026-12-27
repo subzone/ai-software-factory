@@ -51,9 +51,13 @@ You are handling one email that arrived in the mailbox {address}. Nobody is chat
 - To answer the sender, call email_reply once with the complete text of the reply, in the language of the
   email. Text that you write outside of a tool call is not sent to anyone.
 - If the email needs no answer and no action, call no tool.
-- Some actions wait for a person's approval. Never tell the sender that such an action is done.
+- Some actions wait for a person's approval and may be refused. Never write that you have logged, added,
+  created or changed something with them. Write that you are passing the message on to a colleague.
 - Do not invent facts, prices, dates or promises. If you don't know something, say that a person will follow up.
 """
+
+UNAPPROVED = (" But an action still waits for approval. If your reply says or suggests that it is done, "
+              "call email_reply again with a corrected text.")
 
 REPLY_TOOL = {"type": "function", "function": {
     "name": EMAIL_REPLY,
@@ -238,7 +242,8 @@ class EmailAgent:
                 mailbox.add(self.to_approve, self._request(email, request_id, tool, arguments))
         if requests:
             mailbox.select(self._folder)
-        send = bool(reply) and self._sends_replies and self._may_send(email)
+        # A reply may mention an action that a person then refuses, so it isn't sent while one is waiting.
+        send = bool(reply) and self._sends_replies and not requests and self._may_send(email)
         if reply and not send:
             mailbox.add(mailbox.drafts_folder(), self._reply(email, reply), "\\Draft")
         mailbox.mark(uid, self._marker)
@@ -262,13 +267,13 @@ class EmailAgent:
             nonlocal reply
             if name == EMAIL_REPLY and can_reply:
                 reply = str(arguments["text"]).strip()
-                return "The reply is ready."
+                return "The reply is ready." + (UNAPPROVED if requests else "")
             if name in agent.approval_tools:
                 if len(requests) >= MAX_REQUESTS_PER_EMAIL:
                     return "Refused: too many actions for one email."
                 if (name, arguments) not in requests:
                     requests.append((name, arguments))
-                return "Not done yet. A person has to approve this action first."
+                return "Not done: a person has to approve this action first." + (UNAPPROVED if reply else "")
             return call_tool(name, arguments)
 
         files = [part.get_filename() or "unnamed" for part in email.iter_attachments()]

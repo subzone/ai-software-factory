@@ -223,6 +223,16 @@ class EmailAgentTests(unittest.TestCase):
             for message in account.sent:
                 self.assertEqual(message["Auto-Submitted"], "auto-replied")
 
+    def test_does_not_send_while_an_action_waits(self):
+        box = FakeMailbox(incoming(Authentication_Results="mx.me.test; dmarc=pass header.from=example.com"))
+        agent, account = self.build(box, call("email_reply", text="It is logged."), call("ticket"),
+                                    call("email_reply", text="A colleague will look at it."), [{"content": "Done"}],
+                                    tools=[{"name": "email_reply", "requireApproval": False}, TICKET])
+        agent.poll()
+        self.assertEqual(account.sent, [])
+        self.assertIn("call email_reply again", self.model.payloads[2]["messages"][-1]["content"])
+        self.assertIn("A colleague will look", box.read("Drafts")[0].get_content())
+
     def test_reply_is_a_draft_when_approval_is_not_mentioned(self):
         box = FakeMailbox(incoming(Authentication_Results="mx; dmarc=pass"))
         agent, account = self.build(box, call("email_reply", text="Hi"), [{"content": "Done"}],
