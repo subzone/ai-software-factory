@@ -51,12 +51,12 @@ class ChatUsers:
         self._url = f"{url.rstrip('/')}/api/user"
         self._known: dict[str, tuple[float, dict[str, Any]]] = {}
 
-    def __call__(self, authorization: str) -> dict[str, Any]:
+    def __call__(self, authorization: str, fresh: bool = False) -> dict[str, Any]:
         if not authorization.startswith("Bearer "):
             raise Refused(401, "Please sign in to the chat first.")
         key = hashlib.sha256(authorization.encode()).hexdigest()
         now = time.monotonic()
-        if key in self._known and self._known[key][0] > now:
+        if not fresh and key in self._known and self._known[key][0] > now:
             return self._known[key][1]
         request = urllib.request.Request(self._url, headers={"Authorization": authorization})
         try:
@@ -75,7 +75,7 @@ class ChatUsers:
 
 
 class Builder:
-    def __init__(self, repository: Repository, users: Callable[[str], dict[str, Any]], certificate: Callable[[], bytes],
+    def __init__(self, repository: Repository, users: Callable[..., dict[str, Any]], certificate: Callable[[], bytes],
                  check: Callable[..., list[str]] = check_mailbox) -> None:
         self.repository, self.users, self._certificate, self._check = repository, users, certificate, check
         self._checks: dict[str, deque[float]] = defaultdict(deque)
@@ -135,11 +135,18 @@ class Builder:
             raise NotFound(name)  # don't tell that it exists
         return agent
 
+    def _waiting(self, name: str) -> dict[str, Any] | None:
+        return next((c for c in self.repository.changes() if c["name"] == name), None)
+
     def read(self, user: dict[str, Any], body: Any, name: str) -> dict[str, Any]:
-        agent = self._own(user, name)
+        """The agent as it was last saved, so a change that still waits can be changed again."""
+        waiting = self._waiting(name)
+        agent = waiting["agent"] if waiting and not waiting["removes"] else self.repository.agent(name)
+        if not self._may_see(user, agent):
+            raise NotFound(name)
         if not email_trigger(agent):
             raise Refused(409, "This agent has no mailbox, so it can't be changed here.")
-        return to_form(agent)
+        return {**to_form(agent), "published": any(a["name"] == name for a in self.repository.agents())}
 
     def check_mailbox(self, user: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
         mailbox = body.get("mailbox")
@@ -164,19 +171,20 @@ class Builder:
         form = body.get("form")
         if not isinstance(form, dict):
             raise FormProblem("The form is empty.")
-        existing = self._own(user, str(form["name"])) if form.get("name") else None
+        changes, agents = self.repository.changes(), self.repository.agents()
+        versions = [c["agent"] for c in changes] + agents  # what waits comes first
+        existing = None
+        if form.get("name"):
+            existing = next((a for a in versions if a["name"] == form["name"]), None)
+            if not existing or not self._may_see(user, existing):
+                raise NotFound(form["name"])
         agent = build(form, user["email"], self._platform(), existing)
         name, password = agent["name"], str(body.get("password") or "")
-        changes = self.repository.changes()
-        waiting = next((c for c in changes if c["name"] == name), None)
-        if waiting and not self._may_see(user, waiting["agent"]):
-            raise FormProblem("Another agent already has this name. Please choose a different one.")
         if not existing:
-            agents = self.repository.agents()
-            if any(a["name"] == name for a in agents):
+            if any(a["name"] == name for a in versions):
                 raise FormProblem("Another agent already has this name. Please choose a different one.")
-            owned = {a["name"] for a in agents + [c["agent"] for c in changes] if a["owner"] == user["email"]}
-            if not user["admin"] and len(owned - {name}) >= MAX_AGENTS_PER_PERSON:
+            owned = {a["name"] for a in versions if a["owner"] == user["email"]}
+            if not user["admin"] and len(owned) >= MAX_AGENTS_PER_PERSON:
                 raise FormProblem(f"You can have {MAX_AGENTS_PER_PERSON} agents. Remove one first.")
 
         if password:
@@ -184,21 +192,21 @@ class Builder:
             self._folders(user, mailbox, password)  # an agent that can't sign in would only fail later, out of sight
             sealed = seal(password, self._certificate(), f"agent-{name}", SECRET_NAME)
         else:
-            sealed = self._stored_password(name, agent, waiting, existing)
+            sealed = self._stored_password(name, agent, changes, agents)
         files = {f"agents/{name}/agent.yaml": to_yaml(agent),
                  f"agents/{name}/secrets.yaml": to_yaml({"sealedSecrets": {"MAIL_PASSWORD": sealed}})}
-        verb = "Change" if existing else "Add"
+        verb = "Change" if any(a["name"] == name for a in agents) else "Add"
         return {"number": self.repository.propose(
             name, files, f"{verb} the agent {name}",
             f"{verb}s the agent `{name}`. Prepared in the agent builder, where an administrator publishes it.")}
 
-    def _stored_password(self, name: str, agent: dict[str, Any], waiting: Any, existing: Any) -> str:
+    def _stored_password(self, name: str, agent: dict[str, Any], changes: list, agents: list) -> str:
         """The encrypted password that is already in Git, if the mailbox is still the same one.
 
         A password must not go to a server that its owner did not type it for.
         """
-        before = [(waiting["agent"], waiting["sha"])] if waiting and not waiting["removes"] else []
-        before += [(existing, "")] if existing else []
+        before = [(c["agent"], c["sha"]) for c in changes if c["name"] == name and not c["removes"]]
+        before += [(a, "") for a in agents if a["name"] == name]
         for old, ref in before:
             if (email_trigger(old) or {}).get("mailbox") == email_trigger(agent)["mailbox"]:
                 return yaml.safe_load(self.repository.file(f"agents/{name}/secrets.yaml", ref))["sealedSecrets"]["MAIL_PASSWORD"]
@@ -267,7 +275,8 @@ def make_handler(builder: Builder) -> type[BaseHTTPRequestHandler]:
 
         def _api(self, method: str, path: str) -> None:
             try:
-                user = builder.users(self.headers.get("Authorization") or "")
+                # Whoever changes something is checked with the chat every time, in case they just lost access
+                user = builder.users(self.headers.get("Authorization") or "", fresh=method == "POST")
                 body = self._body() if method == "POST" else {}
                 self._json(200, builder.handle(method, path.removeprefix(f"{PATH}/api"), user, body))
             except Refused as exc:

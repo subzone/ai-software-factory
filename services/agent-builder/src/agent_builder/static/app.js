@@ -231,7 +231,7 @@ function showForm(form) {
       el("p", { className: "quiet" }, "When it asks first, replies wait in your Drafts folder. Other actions wait in the folder “Agent … - to approve”: move one to “Agent … - approved” to allow it.")),
     el("details", {}, el("summary", {}, "Add a test email (optional)"), field("Example email", testAsk), field("What a good answer says", testExpect)),
     result,
-    el("div", { className: "row" }, save, isNew ? null : action(el("button", { type: "button", className: "bad" }, "Remove this agent"), result,
+    el("div", { className: "row" }, save, !form.published ? null : action(el("button", { type: "button", className: "bad" }, "Remove this agent"), result,
       async () => { location.hash = `#/change/${(await api(`/agents/${form.name}/remove`, {})).number}`; })),
   );
 }
@@ -289,7 +289,8 @@ async function showChange(number) {
     el("h1", {}, change.removes ? `Remove ${form.displayName}?` : `Review ${form.displayName}`), status,
     el("section", { className: "card" }, el("dl", {}, Object.entries(facts).filter(([, value]) => value)
       .flatMap(([name, value]) => [el("dt", {}, name), el("dd", {}, value)]))),
-    result, el("div", { className: "row" }, publish, discard));
+    result, el("div", { className: "row" }, publish,
+      change.removes ? null : el("a", { href: `#/edit/${form.name}` }, "Change"), discard));
   await showChecks(change.checks).catch((error) => say(status, error.message, true));
 }
 

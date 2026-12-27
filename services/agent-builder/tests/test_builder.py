@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import io
 import json
 import threading
 import unittest
@@ -17,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from agent_builder import mailcheck
-from agent_builder.app import Builder, Refused, make_handler
+from agent_builder.app import Builder, ChatUsers, Refused, make_handler
 from agent_builder.definitions import FormProblem, slug
 from agent_builder.github import NotFound
 from agent_builder.seal import seal
@@ -159,6 +160,17 @@ class BuilderTests(unittest.TestCase):
         number = self.save(ADMIN, name="shop-helper", password="", description="New")
         self.assertEqual(self.repository.change(number)["agent"]["owner"], "ana@me.test")
 
+    def test_waiting_agent_can_be_changed_and_keeps_its_owner(self):
+        first = self.save()
+        self.assertEqual(self.save(ADMIN, name="shop-helper", password="", description="New"), first)
+        self.assertEqual(self.repository.change(first)["agent"]["owner"], "ana@me.test")
+        self.assertEqual(self.builder.handle("GET", "/agents/shop-helper", ANA, {})["description"], "New")
+        with self.assertRaises(FormProblem):  # the empty form is for new agents only
+            self.save(ADMIN)
+        for call in (("GET", "/agents/shop-helper", BOB, {}), ("POST", "/agents", BOB, {"form": form(name="shop-helper")})):
+            with self.assertRaises(NotFound):
+                self.builder.handle(*call)
+
     def test_publishing_needs_passed_checks_and_the_version_that_was_reviewed(self):
         number = self.save()
         with self.assertRaisesRegex(Refused, "changed after"):
@@ -177,7 +189,7 @@ class BuilderTests(unittest.TestCase):
     def test_policy_decides_about_approval(self):
         tools = [{"name": "email_reply", "requireApproval": False}, {"name": "ticket", "requireApproval": False}]
         for data_class, expected in (("internal", [True, True]), ("public", [False, True])):
-            number = self.save(tools=tools, dataClass=data_class)
+            number = self.save(tools=tools, dataClass=data_class, displayName=f"Shop {data_class}")
             chosen = self.repository.change(number)["agent"]["tools"]
             self.assertEqual([t["requireApproval"] for t in chosen], expected)
         with self.assertRaisesRegex(FormProblem, "by themselves"):
@@ -195,7 +207,7 @@ class BuilderTests(unittest.TestCase):
             self.save(displayName=f"Helper {'abc'[number]}")
         with self.assertRaisesRegex(FormProblem, "3 agents"):
             self.save(displayName="Helper d")
-        self.save(displayName="Helper a", description="Changed")  # a waiting agent can still be changed
+        self.save(name="helper-a", description="Changed")  # a waiting agent can still be changed
 
     def test_mailbox_check_is_limited(self):
         body = {"mailbox": MAILBOX, "password": "x"}
@@ -211,7 +223,7 @@ class BuilderTests(unittest.TestCase):
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
-        def users(authorization):
+        def users(authorization, fresh=False):
             if authorization != "Bearer good":
                 raise Refused(401, "Please sign in to the chat first.")
             return ANA
@@ -241,7 +253,24 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in json.loads(content)["tools"]], ["email_reply", "lookup", "ticket"])
 
 
+class ChatUsersTests(unittest.TestCase):
+    def test_changes_ask_the_chat_again(self):
+        users = ChatUsers("http://chat")
+        answers = [io.BytesIO(json.dumps({"email": "Ana@me.test", "role": role}).encode()) for role in ("ADMIN", "USER")]
+        with mock.patch("urllib.request.urlopen", side_effect=answers):
+            self.assertEqual(users("Bearer x"), {"email": "ana@me.test", "admin": True})
+            self.assertTrue(users("Bearer x")["admin"])
+            self.assertFalse(users("Bearer x", fresh=True)["admin"])
+
+
 class MailcheckTests(unittest.TestCase):
+    def test_connects_to_the_address_that_was_checked(self):
+        with mock.patch.object(mailcheck.socket, "getaddrinfo", return_value=[(0, 0, 0, "", ("8.8.8.8", 0))]), \
+                mock.patch.object(mailcheck.socket, "create_connection", side_effect=OSError) as connect:
+            with self.assertRaises(mailcheck.MailboxProblem):
+                mailcheck.check_mailbox("a", "b", "imap.me.test", "smtp.me.test")
+        self.assertEqual(connect.call_args.args[0], ("8.8.8.8", 993))
+
     def test_refuses_servers_inside_the_network(self):
         for address in ("10.0.0.5", "127.0.0.1", "169.254.169.254", "fd00::1"):
             found = [(0, 0, 0, "", ("8.8.8.8", 0)), (0, 0, 0, "", (address, 0))]
